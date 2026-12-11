@@ -19,7 +19,7 @@ use clap::ValueEnum;
 use serde_derive::{Deserialize, Serialize};
 
 // We hardcode the version string to be able to track wire protocol
-// compatibility seperately from rust API compat. For example, adding
+// compatibility separately from rust API compat. For example, adding
 // a new field is wire compatible, but not rust compatible.
 pub const VERSION: &str = "0.4.3";
 
