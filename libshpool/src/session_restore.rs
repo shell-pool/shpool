@@ -38,9 +38,22 @@ impl ConfigExt for config::Manager {
     }
 }
 
-pub trait SessionSpool {
+pub(crate) trait SessionSpool {
     /// Resizes the internal representation to new tty size.
     fn resize(&mut self, size: TtySize);
+
+    /// Return an attacher for restoring the terminal contents.
+    ///
+    /// If None, then the caller should fall back on restore_buffer.
+    fn attacher(&mut self) -> Option<shpool_vterm::Attacher> {
+        None
+    }
+
+    /// Return the underlying vterm, if this spool is backed by one, for driving
+    /// an [`shpool_vterm::Attacher`] returned by [`Self::attacher`].
+    fn term_mut(&mut self) -> Option<&mut shpool_vterm::Term> {
+        None
+    }
 
     /// Gets a byte sequence to restore the on-screen session content.
     ///
@@ -160,6 +173,22 @@ impl SessionSpool for Vterm {
     fn resize(&mut self, size: TtySize) {
         self.term
             .resize(shpool_vterm::Size { height: size.rows as usize, width: size.cols as usize });
+    }
+
+    fn attacher(&mut self) -> Option<shpool_vterm::Attacher> {
+        match self.mode {
+            SessionRestoreMode::Simple => None,
+            SessionRestoreMode::Screen => {
+                Some(self.term.attacher(shpool_vterm::ContentRegion::Screen))
+            }
+            SessionRestoreMode::Lines(nlines) => {
+                Some(self.term.attacher(shpool_vterm::ContentRegion::BottomLines(nlines as usize)))
+            }
+        }
+    }
+
+    fn term_mut(&mut self) -> Option<&mut shpool_vterm::Term> {
+        Some(&mut self.term)
     }
 
     fn restore_buffer(&self) -> Vec<u8> {
