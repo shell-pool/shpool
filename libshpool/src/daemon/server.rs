@@ -712,7 +712,7 @@ impl Server {
                 }
             };
             info!("detached session({}), status = {:?}", session, status);
-            if let shell::ClientConnectionStatus::DetachNone = status {
+            if let shell::ClientConnStatus::DetachNone = status {
                 not_attached_sessions.push(session);
             } else {
                 detached_sessions.push(session);

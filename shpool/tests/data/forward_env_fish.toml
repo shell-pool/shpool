@@ -6,4 +6,8 @@ prompt_prefix = "shpool> "
 forward_env = ["FOO", "BAR"]
 
 [env]
-TERM = ""
+# Fish 4.1+ enables `ignore-terminfo` and `query-term` by default, so with an
+# unset TERM it emits terminal queries ending in DA1 (\x1b[0c]) and blocks for
+# 10s waiting for a response (which never arrives during startup injection or
+# over this test's non-TTY pipe). `dumb` disables those queries.
+TERM = "dumb"
