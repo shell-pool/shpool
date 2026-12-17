@@ -40,7 +40,9 @@ use crate::{
     },
     protocol,
     protocol::ChunkExt as _,
-    session_restore, test_hooks,
+    session_restore,
+    session_restore::SessionSpool,
+    test_hooks,
     tty::TtySizeExt as _,
 };
 
@@ -277,17 +279,6 @@ pub struct SessionMetadata {
 /// each requester gets a fresh private channel.
 pub type MetadataRequest = crossbeam_channel::Sender<SessionMetadata>;
 
-/// Reply to a [`Session::fetch_metadata`] request.
-fn handle_fetch_metadata(spool: &dyn session_restore::SessionSpool, request: MetadataRequest) {
-    let metadata = SessionMetadata {
-        window_title: spool
-            .window_title()
-            .map(|window_title| String::from_utf8_lossy(window_title).into_owned()),
-    };
-    // Nobody needs the reply if the requester has stopped waiting.
-    let _ = request.send(metadata);
-}
-
 pub struct ShellToClientArgs {
     pub conn_id: usize,
     pub tty_size: TtySize,
@@ -360,7 +351,7 @@ impl SessionInner {
                     // The session is already in `shells`, so metadata requests
                     // can arrive before its first client.
                     recv(fetch_metadata) -> request => match request {
-                        Ok(request) => handle_fetch_metadata(&*output_spool, request),
+                        Ok(request) => Self::handle_fetch_metadata(request, &*output_spool),
                         Err(crossbeam_channel::RecvError) => fetch_metadata = crossbeam_channel::never(),
                     },
                 }
@@ -381,202 +372,50 @@ impl SessionInner {
                 let mut do_reattach = false;
                 crossbeam_channel::select! {
                     recv(args.client_connection) -> new_connection => {
-                        let new_conn = match new_connection {
-                            Ok(c) => c,
+                        match new_connection {
+                            Ok(c) => Self::handle_client_conn(
+                                c,
+                                output_spool.as_mut(),
+                                &mut client_conn,
+                                &mut do_reattach,
+                                &mut pty_master,
+                                &mut resize_cmd,
+                            )?,
                             Err(crossbeam_channel::RecvError) => {
                                 info!("client conn: bailing due to RecvError");
                                 return Ok(())
                             },
                         };
-                        match new_conn.req {
-                            ClientConnReq::New(conn) => {
-                                info!("got new connection (rows={}, cols={})", conn.size.rows, conn.size.cols);
-                                do_reattach = true;
-                                let ack = if let ClientConnReq::New(mut old_conn) = client_conn {
-                                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnStatus::Replaced
-                                } else {
-                                    ClientConnStatus::New
-                                };
-
-                                // Always instantly resize the spool, since we don't
-                                // need to inject a delay into that.
-                                output_spool.resize(conn.size.clone());
-
-                                // First resize the pty to be bigger than it needs to be,
-                                // we do this immediately so that the extra size
-                                // can "bake" for a little bit, which emacs seems
-                                // to require in order to pick up the jiggle.
-                                let oversize = TtySize {
-                                    rows: conn.size.rows + 1,
-                                    cols: conn.size.cols + 1,
-                                    xpixel: conn.size.xpixel,
-                                    ypixel: conn.size.ypixel,
-                                };
-                                oversize.set_fd(pty_master.raw_fd())?;
-
-                                // Prepare a resize command for pty to execute later.
-                                resize_cmd = Some(ResizeCmd {
-                                    size: conn.size.clone(),
-                                    when: time::Instant::now().add(REATTACH_RESIZE_DELAY),
-                                });
-                                client_conn = ClientConnReq::New(conn);
-
-                                if let Err(e) = new_conn.reply.send(ack) {
-                                    warn!("sending client connection ack: {:?}", e);
-                                }
-                            }
-                            ClientConnReq::Disconnect => {
-                                let ack = if let ClientConnReq::New(mut old_conn) = client_conn {
-                                    info!("disconnect, shutting down client stream");
-                                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnStatus::Detached
-                                } else {
-                                    info!("disconnect, no client stream to shut down");
-                                    ClientConnStatus::DetachNone
-                                };
-                                client_conn = ClientConnReq::Disconnect;
-
-                                if let Err(e) = new_conn.reply.send(ack) {
-                                    warn!("sending client disconnect ack: {:?}", e);
-                                }
-                            }
-                            ClientConnReq::DisconnectExit(exit_status) => {
-                                let ack = if let ClientConnReq::New(mut old_conn) = client_conn {
-                                    info!("disconnectexit({}), shutting down client stream",
-                                           exit_status);
-
-                                    // write an exit status frame so the attach process
-                                    // can exit with the same exit code as the child shell
-                                    Self::write_exit_chunk(&mut old_conn.sink, exit_status);
-                                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-
-                                    ClientConnStatus::Detached
-                                } else {
-                                    info!(
-                                        "disconnectexit({}), no client stream to shut down",
-                                          exit_status);
-                                    ClientConnStatus::DetachNone
-                                };
-                                if let Err(e) = new_conn.reply.send(ack) {
-                                    warn!("sending client disconnect exit ack: {:?}", e);
-                                }
-
-                                return Ok(());
-                            }
-                        }
                     }
                     recv(args.tty_size_change) -> size => {
-                        let size = match size {
-                            Ok(s) => s,
+                        match size {
+                            Ok(s) => Self::handle_resize(s, output_spool.as_mut(), &mut resize_cmd)?,
                             Err(err) => {
                                 warn!("size change: bailing due to: {:?}", err);
                                 return Ok(());
                             },
                         };
-                        info!("resize size={:?}", size.req);
-                        output_spool.resize(size.req.clone());
-                        resize_cmd = Some(ResizeCmd {
-                            size: size.req,
-                            // No delay needed for ordinary resizes, just
-                            // for reconnects.
-                            when: time::Instant::now(),
-                        });
-                        if let Err(e) = size.reply.send(()) {
-                            warn!("sending resize ack: {:?}", e);
-                        }
                     }
                     recv(args.heartbeat) -> heartbeat => {
-                        let heartbeat = match heartbeat {
-                            Ok(h) => h,
+                        match heartbeat {
+                            Ok(h) => Self::handle_heartbeat(h, &mut client_conn)?,
                             Err(err) => {
                                 warn!("err recving heartbeat msg: {:?}", err);
                                 return Ok(());
                             }
                         };
-                        let client_present = if let ClientConnReq::New(conn) = &mut client_conn {
-                            let chunk = Chunk { kind: ChunkKind::Heartbeat, buf: &[] };
-                            let write_result = if test_hooks::maybe_fail("heartbeat-write") {
-                                Err(io::Error::from_raw_os_error(libc::ECONNRESET))
-                            } else {
-                                chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
-                            };
-                            match write_result {
-                                Ok(_) => {
-                                    trace!("wrote heartbeat");
-                                    true
-                                }
-                                Err(e) => {
-                                    info!("heartbeat write err, assuming hangup: {:?}", e);
-                                    // A failed client write must not terminate the
-                                    // session's long-lived output worker. Shut down
-                                    // every clone so client->shell also wakes up.
-                                    if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
-                                        warn!("shutting down client after heartbeat error: {:?}", err);
-                                    }
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-
-                        if !client_present {
-                            client_conn = ClientConnReq::Disconnect;
-                        }
-
-                        test_hooks::emit("daemon-wrote-heartbeat");
-
-                        if let Err(e) = heartbeat.reply.send((heartbeat.req, client_present)) {
-                            warn!("sending heartbeat ack: {:?}", e);
-                        }
                     }
                     recv(args.maybe_switch) -> maybe_switch => {
-                        let maybe_switch = match maybe_switch {
-                            Ok(ms) => ms,
+                        match maybe_switch {
+                            Ok(ms) => Self::handle_maybe_switch(ms, &mut client_conn)?,
                             Err(e) => {
                                 error!("error recving MaybeSwitch: {:?}", e);
-                                continue;
                             },
                         };
-
-                        let conn = if let ClientConnReq::New(c) = &mut client_conn {
-                            c
-                        } else {
-                            info!("got MaybeSwitch, but no attached client, dropping");
-                            continue;
-                        };
-
-                        let mut encoded = Vec::new();
-                        if let Err(e) = protocol::encode_to(&maybe_switch, &mut encoded) {
-                            error!("error encoding MaybeSwitch: {:?}", e);
-                            continue;
-                        }
-
-                        let chunk = Chunk { kind: ChunkKind::MaybeSwitch, buf: &encoded[..] };
-                        let write_result = if test_hooks::maybe_fail("maybe-switch-write") {
-                            Err(io::Error::from_raw_os_error(libc::ECONNRESET))
-                        } else {
-                            chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
-                        };
-                        match write_result {
-                            Ok(_) => {
-                                trace!("wrote MaybeSwitch");
-                            }
-                            Err(e) => {
-                                info!("MaybeSwitch write err, assuming hangup: {:?}", e);
-                                if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
-                                    warn!("shutting down client after MaybeSwitch error: {:?}", err);
-                                }
-                                client_conn = ClientConnReq::Disconnect;
-                            }
-                        }
                     }
                     recv(fetch_metadata) -> request => match request {
                         Ok(request) => {
-                            handle_fetch_metadata(&*output_spool, request);
+                            Self::handle_fetch_metadata(request, &*output_spool);
                             // Skip the poll so a burst of requests is handled
                             // without intervening polls.
                             continue;
@@ -746,6 +585,207 @@ impl SessionInner {
         Ok(thread::Builder::new()
             .name(format!("shell->client({})", self.name))
             .spawn(move || log_if_error("error in shell->client", closure()))?)
+    }
+
+    fn handle_client_conn(
+        new_conn: ClientConnMsg,
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        do_reattach: &mut bool,
+        pty_master: &mut shpool_pty::fork::Master,
+        resize_cmd: &mut Option<ResizeCmd>,
+    ) -> anyhow::Result<()> {
+        match new_conn.req {
+            ClientConnReq::New(conn) => {
+                info!("got new connection (rows={}, cols={})", conn.size.rows, conn.size.cols);
+                *do_reattach = true;
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    Self::write_exit_chunk(&mut old_conn.sink, 0);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    ClientConnStatus::Replaced
+                } else {
+                    ClientConnStatus::New
+                };
+
+                // Always instantly resize the spool, since we don't
+                // need to inject a delay into that.
+                output_spool.resize(conn.size.clone());
+
+                // First resize the pty to be bigger than it needs to be,
+                // we do this immediately so that the extra size
+                // can "bake" for a little bit, which emacs seems
+                // to require in order to pick up the jiggle.
+                let oversize = TtySize {
+                    rows: conn.size.rows + 1,
+                    cols: conn.size.cols + 1,
+                    xpixel: conn.size.xpixel,
+                    ypixel: conn.size.ypixel,
+                };
+                oversize.set_fd(pty_master.raw_fd())?;
+
+                // Prepare a resize command for pty to execute later.
+                *resize_cmd = Some(ResizeCmd {
+                    size: conn.size.clone(),
+                    when: time::Instant::now().add(REATTACH_RESIZE_DELAY),
+                });
+                *client_conn = ClientConnReq::New(conn);
+
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client connection ack: {:?}", e);
+                }
+                Ok(())
+            }
+            ClientConnReq::Disconnect => {
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    info!("disconnect, shutting down client stream");
+                    Self::write_exit_chunk(&mut old_conn.sink, 0);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    ClientConnStatus::Detached
+                } else {
+                    info!("disconnect, no client stream to shut down");
+                    ClientConnStatus::DetachNone
+                };
+                *client_conn = ClientConnReq::Disconnect;
+
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client disconnect ack: {:?}", e);
+                }
+                Ok(())
+            }
+            ClientConnReq::DisconnectExit(exit_status) => {
+                let ack = if let ClientConnReq::New(old_conn) = client_conn {
+                    info!("disconnectexit({}), shutting down client stream", exit_status);
+
+                    // write an exit status frame so the attach process
+                    // can exit with the same exit code as the child shell
+                    Self::write_exit_chunk(&mut old_conn.sink, exit_status);
+                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+
+                    ClientConnStatus::Detached
+                } else {
+                    info!("disconnectexit({}), no client stream to shut down", exit_status);
+                    ClientConnStatus::DetachNone
+                };
+                if let Err(e) = new_conn.reply.send(ack) {
+                    warn!("sending client disconnect exit ack: {:?}", e);
+                }
+
+                Ok(())
+            }
+        }
+    }
+
+    fn handle_resize(
+        size: TtySizeChangeMsg,
+        output_spool: &mut dyn SessionSpool,
+        resize_cmd: &mut Option<ResizeCmd>,
+    ) -> anyhow::Result<()> {
+        info!("resize size={:?}", size.req);
+        output_spool.resize(size.req.clone());
+        *resize_cmd = Some(ResizeCmd {
+            size: size.req,
+            // No delay needed for ordinary resizes, just
+            // for reconnects.
+            when: time::Instant::now(),
+        });
+        if let Err(e) = size.reply.send(()) {
+            warn!("sending resize ack: {:?}", e);
+        }
+        Ok(())
+    }
+
+    fn handle_heartbeat(
+        heartbeat: HeartbeatMsg,
+        client_conn: &mut ClientConnReq,
+    ) -> anyhow::Result<()> {
+        let client_present = if let ClientConnReq::New(conn) = client_conn {
+            let chunk = Chunk { kind: ChunkKind::Heartbeat, buf: &[] };
+            let write_result = if test_hooks::maybe_fail("heartbeat-write") {
+                Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+            } else {
+                chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
+            };
+            match write_result {
+                Ok(_) => {
+                    trace!("wrote heartbeat");
+                    true
+                }
+                Err(e) => {
+                    info!("heartbeat write err, assuming hangup: {:?}", e);
+                    // A failed client write must not terminate the
+                    // session's long-lived output worker. Shut down
+                    // every clone so client->shell also wakes up.
+                    if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
+                        warn!("shutting down client after heartbeat error: {:?}", err);
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if !client_present {
+            *client_conn = ClientConnReq::Disconnect;
+        }
+
+        test_hooks::emit("daemon-wrote-heartbeat");
+
+        if let Err(e) = heartbeat.reply.send((heartbeat.req, client_present)) {
+            warn!("sending heartbeat ack: {:?}", e);
+        }
+
+        Ok(())
+    }
+
+    fn handle_maybe_switch(
+        maybe_switch: MaybeSwitch,
+        client_conn: &mut ClientConnReq,
+    ) -> anyhow::Result<()> {
+        let conn = if let ClientConnReq::New(c) = client_conn {
+            c
+        } else {
+            info!("got MaybeSwitch, but no attached client, dropping");
+            return Ok(());
+        };
+
+        let mut encoded = Vec::new();
+        if let Err(e) = protocol::encode_to(&maybe_switch, &mut encoded) {
+            error!("error encoding MaybeSwitch: {:?}", e);
+            return Ok(());
+        }
+
+        let chunk = Chunk { kind: ChunkKind::MaybeSwitch, buf: &encoded[..] };
+        let write_result = if test_hooks::maybe_fail("maybe-switch-write") {
+            Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+        } else {
+            chunk.write_to(&mut conn.sink).and_then(|_| conn.sink.flush())
+        };
+        match write_result {
+            Ok(_) => {
+                trace!("wrote MaybeSwitch");
+            }
+            Err(e) => {
+                info!("MaybeSwitch write err, assuming hangup: {:?}", e);
+                if let Err(err) = shutdown_socket(&conn.stream, net::Shutdown::Both) {
+                    warn!("shutting down client after MaybeSwitch error: {:?}", err);
+                }
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Reply to a [`Session::fetch_metadata`] request.
+    fn handle_fetch_metadata(request: MetadataRequest, spool: &dyn session_restore::SessionSpool) {
+        let metadata = SessionMetadata {
+            window_title: spool
+                .window_title()
+                .map(|window_title| String::from_utf8_lossy(window_title).into_owned()),
+        };
+        // Nobody needs the reply if the requester has stopped waiting.
+        let _ = request.send(metadata);
     }
 
     fn write_exit_chunk<W: io::Write>(mut sink: W, status: i32) {
