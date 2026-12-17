@@ -1022,9 +1022,9 @@ dependencies = [
 
 [[package]]
 name = "shpool-vterm"
-version = "0.2.8"
+version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b62c87971cb7c1986e215f18713f174550922197a95f0941cbe7e0e3b0d4582"
+checksum = "9b6e1ec4e2524db7a99c24db88da53415c79fcd950e535b0da7ae1020228a655"
 dependencies = [
  "anyhow",
  "bitflags",

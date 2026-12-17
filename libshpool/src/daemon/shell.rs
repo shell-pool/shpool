@@ -178,7 +178,7 @@ pub struct SessionInner {
 
 /// A notification that a new client has connected, sent to the
 /// shell->client thread.
-pub struct ClientConnection {
+pub(crate) struct ClientConn {
     /// All output data should be written to this sink rather than
     /// directly to the unix stream.
     sink: io::BufWriter<UnixStream>,
@@ -191,7 +191,7 @@ pub struct ClientConnection {
 }
 
 #[derive(Debug)]
-pub enum ClientConnectionStatus {
+pub(crate) enum ClientConnStatus {
     /// The new session replaced an existing session client.
     Replaced,
     /// The new session attached to a shell with no existing client.
@@ -241,12 +241,12 @@ fn shutdown_socket(
 /// Messages to the shell->client thread to add or remove a client connection.
 pub(crate) struct ClientConnMsg {
     pub req: ClientConnReq,
-    pub reply: crossbeam_channel::Sender<ClientConnectionStatus>,
+    pub reply: crossbeam_channel::Sender<ClientConnStatus>,
 }
 
 pub(crate) enum ClientConnReq {
     /// Accept a newly connected client
-    New(ClientConnection),
+    New(ClientConn),
     /// Disconnect the client and exit the shell->client loop since
     /// the client shell has exited with the given exit status.
     DisconnectExit(i32),
@@ -365,7 +365,7 @@ impl SessionInner {
                     },
                 }
             };
-            if let Err(e) = init_client_conn.reply.send(ClientConnectionStatus::New) {
+            if let Err(e) = init_client_conn.reply.send(ClientConnStatus::New) {
                 warn!("sending initial client connection ack: {:?}", e);
             }
             let mut client_conn = init_client_conn.req;
@@ -395,9 +395,9 @@ impl SessionInner {
                                 let ack = if let ClientConnReq::New(mut old_conn) = client_conn {
                                     Self::write_exit_chunk(&mut old_conn.sink, 0);
                                     shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnectionStatus::Replaced
+                                    ClientConnStatus::Replaced
                                 } else {
-                                    ClientConnectionStatus::New
+                                    ClientConnStatus::New
                                 };
 
                                 // Always instantly resize the spool, since we don't
@@ -432,10 +432,10 @@ impl SessionInner {
                                     info!("disconnect, shutting down client stream");
                                     Self::write_exit_chunk(&mut old_conn.sink, 0);
                                     shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-                                    ClientConnectionStatus::Detached
+                                    ClientConnStatus::Detached
                                 } else {
                                     info!("disconnect, no client stream to shut down");
-                                    ClientConnectionStatus::DetachNone
+                                    ClientConnStatus::DetachNone
                                 };
                                 client_conn = ClientConnReq::Disconnect;
 
@@ -453,12 +453,12 @@ impl SessionInner {
                                     Self::write_exit_chunk(&mut old_conn.sink, exit_status);
                                     shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
 
-                                    ClientConnectionStatus::Detached
+                                    ClientConnStatus::Detached
                                 } else {
                                     info!(
                                         "disconnectexit({}), no client stream to shut down",
                                           exit_status);
-                                    ClientConnectionStatus::DetachNone
+                                    ClientConnStatus::DetachNone
                                 };
                                 if let Err(e) = new_conn.reply.send(ack) {
                                     warn!("sending client disconnect exit ack: {:?}", e);
@@ -800,7 +800,7 @@ impl SessionInner {
                 .client_connection
                 .send_timeout(
                     ClientConnMsg {
-                        req: ClientConnReq::New(ClientConnection {
+                        req: ClientConnReq::New(ClientConn {
                             sink: output_sink,
                             size: init_tty_size,
                             stream: shell_to_client_client_stream,
