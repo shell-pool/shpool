@@ -17,7 +17,7 @@ use std::{
     io::{Read, Write},
     net,
     ops::Add,
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -65,6 +65,10 @@ const SHELL_TO_CLIENT_POLL_MS: u16 = 50;
 // How long to wait before giving up while trying to talk to the
 // shell->client thread.
 const SHELL_TO_CLIENT_CTL_TIMEOUT: time::Duration = time::Duration::from_millis(300);
+
+// How long to wait for a terminal to respond to a single round of attach
+// probes before timing out the round and proceeding with the restore.
+const ATTACH_PROBE_TIMEOUT: time::Duration = time::Duration::from_millis(500);
 
 /// Lifecycle state tracking when sessions were last connected/disconnected and
 /// by whom. The fields update in lockstep, so they live behind a single private
@@ -188,8 +192,26 @@ pub(crate) struct ClientConn {
     size: TtySize,
     /// The raw unix socket stream. The shell->client thread should
     /// never write to this directly, just use it for control
-    /// operations like shutdown.
+    /// operations like shutdown and reading data during attach.
     stream: UnixStream,
+    /// Signaled once the shell->client thread has finished any iterative attach
+    /// handshake so the client->shell thread can start reading from the shared
+    /// stream without racing for probe replies.
+    attach_ready: Option<crossbeam_channel::Sender<()>>,
+}
+
+impl ClientConn {
+    fn signal_attach_ready(&mut self) {
+        if let Some(tx) = self.attach_ready.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+struct SessionRestoreAttacher {
+    attacher: shpool_vterm::Attacher,
+    /// When the current probe round should be treated as timed out.
+    deadline: time::Instant,
 }
 
 #[derive(Debug)]
@@ -335,10 +357,7 @@ impl SessionInner {
             // output actually changes the title.
             let mut published_window_title: Option<Vec<u8>> = None;
             let mut buf: Vec<u8> = vec![0; consts::BUF_SIZE];
-            let mut poll_fds = [poll::PollFd::new(
-                watchable_master.borrow_fd(),
-                PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
-            )];
+            let mut session_restore_attacher: Option<SessionRestoreAttacher> = None;
 
             // block until we get the first connection attached so that we don't
             // drop the initial prompt on the floor
@@ -356,11 +375,25 @@ impl SessionInner {
                     },
                 }
             };
+            let mut client_conn = init_client_conn.req;
             if let Err(e) = init_client_conn.reply.send(ClientConnStatus::New) {
                 warn!("sending initial client connection ack: {:?}", e);
             }
-            let mut client_conn = init_client_conn.req;
             info!("got initial client connection");
+            // Prime the iterative attacher on initial attach for vterm-backed
+            // spools so terminal capabilities (e.g. kitty keyboard support) are
+            // probed on fresh sessions as well as reattaches. Leave non-vterm
+            // spools alone so they don't emit a restore buffer on fresh attach.
+            if output_spool.term_mut().is_some() {
+                Self::restore_term_contents(
+                    output_spool.as_mut(),
+                    &mut client_conn,
+                    &mut session_restore_attacher,
+                    &mut pty_master,
+                );
+            } else if let ClientConnReq::New(conn) = &mut client_conn {
+                conn.signal_attach_ready();
+            }
 
             let mut resize_cmd = if let ClientConnReq::New(conn) = &client_conn {
                 Some(ResizeCmd { size: conn.size.clone(), when: time::Instant::now() })
@@ -369,7 +402,7 @@ impl SessionInner {
             };
 
             loop {
-                let mut do_reattach = false;
+                let mut needs_restore = false;
                 crossbeam_channel::select! {
                     recv(args.client_connection) -> new_connection => {
                         match new_connection {
@@ -377,7 +410,8 @@ impl SessionInner {
                                 c,
                                 output_spool.as_mut(),
                                 &mut client_conn,
-                                &mut do_reattach,
+                                &mut needs_restore,
+                                &mut session_restore_attacher,
                                 &mut pty_master,
                                 &mut resize_cmd,
                             )?,
@@ -447,55 +481,95 @@ impl SessionInner {
                     resize_cmd = None;
                 }
 
-                if do_reattach {
-                    info!("executing reattach protocol");
-                    let restore_buf = output_spool.restore_buffer();
-                    if let (true, ClientConnReq::New(conn)) =
-                        (!restore_buf.is_empty(), &mut client_conn)
-                    {
-                        trace!("restore chunk='{}'", String::from_utf8_lossy(&restore_buf[..]));
-                        // send the restore buffer, broken up into chunks so
-                        // that we don't make the client
-                        // allocate too much
-                        for block in restore_buf.chunks(consts::BUF_SIZE) {
-                            let chunk = Chunk { kind: ChunkKind::Data, buf: block };
-
-                            if let Err(err) = chunk.write_to(&mut conn.sink) {
-                                warn!("err writing session-restore buf: {:?}", err);
-                            }
-                        }
-                        if let Err(err) = conn.sink.flush() {
-                            warn!("err flushing session-restore: {:?}", err);
-                        }
-                    }
+                if needs_restore {
+                    Self::restore_term_contents(
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    );
                 }
 
-                // TODO(ethan): what if poll times out on a tick when we have
-                // just set up a restore chunk? It looks like we
-                // will just drop the data as things are now.
+                if !matches!(client_conn, ClientConnReq::New(_)) {
+                    session_restore_attacher = None;
+                }
 
-                // Block until the shell has some data for us so we can be sure
-                // our reads always succeed. We don't want to
-                // end up blocked forever on a read while
-                // a client is trying to attach.
-                let nready = match poll::poll(&mut poll_fds, SHELL_TO_CLIENT_POLL_MS) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        error!("polling pty master: {:?}", e);
-                        return Err(e)?;
+                let poll_timeout_ms = match &session_restore_attacher {
+                    Some(state) => {
+                        let rem = state.deadline.saturating_duration_since(time::Instant::now());
+                        if rem.is_zero() {
+                            0
+                        } else {
+                            rem.as_millis().clamp(1, u128::from(SHELL_TO_CLIENT_POLL_MS)) as u16
+                        }
+                    }
+                    None => SHELL_TO_CLIENT_POLL_MS,
+                };
+
+                // Block until the shell has some data for us (or the client
+                // sends a reply during an active attach handshake) so we can be
+                // sure our reads always succeed. We don't want to end up
+                // blocked forever on a read while a client is trying to attach.
+                let (poll_res, pty_revents, client_revents) = {
+                    let master_fd = poll::PollFd::new(
+                        watchable_master.borrow_fd(),
+                        PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
+                    );
+                    if let (Some(_), ClientConnReq::New(conn)) =
+                        (&session_restore_attacher, &client_conn)
+                    {
+                        let mut fds = [
+                            master_fd,
+                            poll::PollFd::new(
+                                conn.stream.as_fd(),
+                                PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
+                            ),
+                        ];
+                        let res = poll::poll(&mut fds, poll_timeout_ms);
+                        (
+                            res,
+                            fds[0].revents().unwrap_or_else(PollFlags::empty),
+                            Some(fds[1].revents().unwrap_or_else(PollFlags::empty)),
+                        )
+                    } else {
+                        let mut fds = [master_fd];
+                        let res = poll::poll(&mut fds, poll_timeout_ms);
+                        (res, fds[0].revents().unwrap_or_else(PollFlags::empty), None)
                     }
                 };
-                if nready == 0 {
-                    // if timeout
-                    continue;
+                match poll_res {
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(e) => {
+                        error!("polling pty master: {:?}", e);
+                        Err(e)?;
+                    }
                 }
-                if nready != 1 {
-                    return Err(anyhow!("shell->client thread: expected exactly 1 ready fd"));
+
+                if let Some(revents) = client_revents {
+                    Self::handle_client_poll_wake(
+                        revents,
+                        &mut buf,
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    );
                 }
-                let hangup = poll_fds[0]
-                    .revents()
-                    .map(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
-                    .unwrap_or(false);
+
+                if session_restore_attacher
+                    .as_ref()
+                    .is_some_and(|s| time::Instant::now() >= s.deadline)
+                {
+                    Self::handle_attach_timeout(
+                        output_spool.as_mut(),
+                        &mut client_conn,
+                        &mut session_restore_attacher,
+                        &mut pty_master,
+                    );
+                }
+
+                let hangup = pty_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR);
                 if hangup {
                     info!("pty master hung up, exiting shell->client thread");
 
@@ -509,6 +583,9 @@ impl SessionInner {
                         }
                     }
                     return Ok(());
+                }
+                if !pty_revents.contains(PollFlags::POLLIN) {
+                    continue;
                 }
                 let len = match pty_master.read(&mut buf) {
                     Ok(l) => l,
@@ -578,6 +655,7 @@ impl SessionInner {
                 }
                 if reset_client_conn {
                     client_conn = ClientConnReq::Disconnect;
+                    session_restore_attacher = None;
                 }
             }
         };
@@ -591,14 +669,16 @@ impl SessionInner {
         new_conn: ClientConnMsg,
         output_spool: &mut dyn SessionSpool,
         client_conn: &mut ClientConnReq,
-        do_reattach: &mut bool,
+        needs_restore: &mut bool,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
         pty_master: &mut shpool_pty::fork::Master,
         resize_cmd: &mut Option<ResizeCmd>,
     ) -> anyhow::Result<()> {
         match new_conn.req {
             ClientConnReq::New(conn) => {
                 info!("got new connection (rows={}, cols={})", conn.size.rows, conn.size.cols);
-                *do_reattach = true;
+                *needs_restore = true;
+                *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
                     Self::write_exit_chunk(&mut old_conn.sink, 0);
                     shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
@@ -636,6 +716,7 @@ impl SessionInner {
                 Ok(())
             }
             ClientConnReq::Disconnect => {
+                *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
                     info!("disconnect, shutting down client stream");
                     Self::write_exit_chunk(&mut old_conn.sink, 0);
@@ -653,8 +734,10 @@ impl SessionInner {
                 Ok(())
             }
             ClientConnReq::DisconnectExit(exit_status) => {
+                *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
                     info!("disconnectexit({}), shutting down client stream", exit_status);
+                    old_conn.attach_ready.take();
 
                     // write an exit status frame so the attach process
                     // can exit with the same exit code as the child shell
@@ -788,6 +871,189 @@ impl SessionInner {
         let _ = request.send(metadata);
     }
 
+    fn restore_term_contents(
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) {
+        info!("executing reattach protocol");
+        let ClientConnReq::New(conn) = client_conn else {
+            return;
+        };
+
+        if let Some(mut attacher) = output_spool.attacher() {
+            info!("starting iterative attach");
+            let term =
+                output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+            let step = attacher.start(term);
+            match Self::apply_attach_step(&step, conn, pty_master) {
+                Ok(true) => {
+                    *session_restore_attacher = Some(SessionRestoreAttacher {
+                        attacher,
+                        deadline: time::Instant::now() + ATTACH_PROBE_TIMEOUT,
+                    });
+                }
+                Ok(false) => {
+                    conn.signal_attach_ready();
+                }
+                Err(err) => {
+                    warn!("err writing initial attach step: {:?}", err);
+                    *client_conn = ClientConnReq::Disconnect;
+                    *session_restore_attacher = None;
+                }
+            }
+            return;
+        }
+
+        let restore_buf = output_spool.restore_buffer();
+        if !restore_buf.is_empty() {
+            trace!("restore chunk='{}'", String::from_utf8_lossy(&restore_buf[..]));
+            // send the restore buffer, broken up into chunks so
+            // that we don't make the client
+            // allocate too much
+            for block in restore_buf.chunks(consts::BUF_SIZE) {
+                let chunk = Chunk { kind: ChunkKind::Data, buf: block };
+
+                if let Err(err) = chunk.write_to(&mut conn.sink) {
+                    warn!("err writing session-restore buf: {:?}", err);
+                }
+            }
+            if let Err(err) = conn.sink.flush() {
+                warn!("err flushing session-restore: {:?}", err);
+            }
+        }
+        conn.signal_attach_ready();
+    }
+
+    /// Handle readiness events on the client stream during an active iterative
+    /// attach handshake.
+    fn handle_client_poll_wake(
+        revents: PollFlags,
+        buf: &mut [u8],
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) {
+        if revents.is_empty() {
+            return;
+        }
+        let ClientConnReq::New(conn) = client_conn else {
+            return;
+        };
+
+        if !revents.contains(PollFlags::POLLIN) {
+            if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                info!("client hung up during attach handshake");
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+            }
+            return;
+        }
+
+        let n = match conn.stream.read(buf) {
+            Ok(0) => {
+                info!("client EOF during attach handshake");
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+                return;
+            }
+            Ok(n) => n,
+            Err(e)
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
+            {
+                return;
+            }
+            Err(e) => {
+                warn!("reading from client during reattach: {:?}", e);
+                *client_conn = ClientConnReq::Disconnect;
+                *session_restore_attacher = None;
+                return;
+            }
+        };
+
+        let Some(mut state) = session_restore_attacher.take() else {
+            return;
+        };
+        let term = output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+        let step = state.attacher.step(term, &buf[..n]);
+        match Self::apply_attach_step(&step, conn, pty_master) {
+            Ok(true) => {
+                if !step.to_terminal.is_empty() {
+                    state.deadline = time::Instant::now() + ATTACH_PROBE_TIMEOUT;
+                }
+                *session_restore_attacher = Some(state);
+            }
+            Ok(false) => {
+                info!("iterative attach complete");
+                conn.signal_attach_ready();
+            }
+            Err(err) => {
+                warn!("err writing attach step: {:?}", err);
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+    }
+
+    /// Advance an active iterative attach handshake after its current probe
+    /// round times out.
+    fn handle_attach_timeout(
+        output_spool: &mut dyn SessionSpool,
+        client_conn: &mut ClientConnReq,
+        session_restore_attacher: &mut Option<SessionRestoreAttacher>,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) {
+        let Some(mut state) = session_restore_attacher.take() else {
+            return;
+        };
+        let ClientConnReq::New(conn) = client_conn else {
+            return;
+        };
+
+        debug!("attach handshake round timed out");
+        let term = output_spool.term_mut().expect("spool returning attacher must provide term_mut");
+        let step = state.attacher.timed_out(term);
+        match Self::apply_attach_step(&step, conn, pty_master) {
+            Ok(true) => {
+                state.deadline = time::Instant::now() + ATTACH_PROBE_TIMEOUT;
+                *session_restore_attacher = Some(state);
+            }
+            Ok(false) => {
+                info!("iterative attach finished after timeout");
+                conn.signal_attach_ready();
+            }
+            Err(err) => {
+                warn!("err writing attach timeout step: {:?}", err);
+                *client_conn = ClientConnReq::Disconnect;
+            }
+        }
+    }
+
+    /// Apply a single step of an iterative attach handshake. Returns whether
+    /// the attacher is still waiting for a reply from the terminal.
+    fn apply_attach_step(
+        step: &shpool_vterm::AttachStep,
+        conn: &mut ClientConn,
+        pty_master: &mut shpool_pty::fork::Master,
+    ) -> anyhow::Result<bool> {
+        if !step.to_terminal.is_empty() {
+            for block in step.to_terminal.chunks(consts::BUF_SIZE) {
+                let chunk = Chunk { kind: ChunkKind::Data, buf: block };
+                chunk.write_to(&mut conn.sink).context("writing attach chunk")?;
+            }
+            conn.sink.flush().context("flushing attach chunk")?;
+        }
+
+        if !step.to_pty.is_empty() {
+            if let Err(err) = pty_master.write_all(&step.to_pty) {
+                warn!("err writing attach pty chunk: {:?}", err);
+            }
+        }
+
+        Ok(step.awaiting_reply)
+    }
+
     fn write_exit_chunk<W: io::Write>(mut sink: W, status: i32) {
         let status_buf: [u8; 4] = status.to_le_bytes();
         let chunk = Chunk { kind: ChunkKind::ExitStatus, buf: status_buf.as_slice() };
@@ -832,6 +1098,7 @@ impl SessionInner {
         let output_sink =
             io::BufWriter::new(client_stream.try_clone().context("wrapping stream in bufwriter")?);
 
+        let (attach_ready_tx, attach_ready_rx) = crossbeam_channel::bounded(1);
         {
             let _s = span!(Level::INFO, "initial_attach_lock(shell_to_client_ctl)").entered();
             let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
@@ -844,6 +1111,7 @@ impl SessionInner {
                             sink: output_sink,
                             size: init_tty_size,
                             stream: shell_to_client_client_stream,
+                            attach_ready: Some(attach_ready_tx),
                         }),
                         reply: client_conn_reply_tx,
                     },
@@ -867,7 +1135,13 @@ impl SessionInner {
         thread::scope(|s| -> anyhow::Result<()> {
             // Spawn the main data transport threads
             let client_to_shell_h = self.spawn_client_to_shell(
-                s, conn_id, &stop, &pty_master, &mut client_to_shell_client_stream)?;
+                s,
+                conn_id,
+                &stop,
+                &pty_master,
+                &mut client_to_shell_client_stream,
+                attach_ready_rx,
+            )?;
 
             // Send a steady stream of heartbeats to the client
             // so that if the connection unexpectedly goes
@@ -975,6 +1249,7 @@ impl SessionInner {
         stop: &'scope AtomicBool,
         pty_master: &'scope shpool_pty::fork::Master,
         shell_to_client_client_stream: &'scope mut UnixStream,
+        attach_ready_rx: crossbeam_channel::Receiver<()>,
     ) -> anyhow::Result<thread::ScopedJoinHandle<'scope, anyhow::Result<()>>> {
         let empty_bindings = vec![config::Keybinding {
             binding: String::from("Ctrl-Space Ctrl-q"),
@@ -1004,6 +1279,24 @@ impl SessionInner {
                                                 // offset>)
                 let mut buf: Vec<u8> = vec![0; consts::BUF_SIZE];
                 let mut partial_keybinding = vec![];
+
+                // Wait for shell->client to finish any iterative attach
+                // handshake before reading from the shared unix stream so we
+                // don't race for probe replies.
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        info!("recvd stop msg while waiting for attach handshake");
+                        return Ok(());
+                    }
+                    match attach_ready_rx.recv_timeout(consts::JOIN_POLL_DURATION) {
+                        Ok(()) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            info!("attach handshake channel closed, exiting client->shell");
+                            return Ok(());
+                        }
+                    }
+                }
 
                 loop {
                     if stop.load(Ordering::Relaxed) {
