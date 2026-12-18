@@ -1,0 +1,14 @@
+norc = true
+noecho = true
+shell = "/bin/bash"
+session_restore_mode = "screen"
+session_restore_engine = "vterm"
+prompt_prefix = ""
+
+[env]
+PS1 = "prompt> "
+TERM = ""
+
+[[keybinding]]
+binding = "a a a a a"
+action = "noop"

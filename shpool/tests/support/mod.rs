@@ -16,6 +16,7 @@ use anyhow::{anyhow, Context};
 pub mod attach;
 pub mod daemon;
 pub mod events;
+pub mod fake_terminal;
 pub mod line_matcher;
 pub mod tmpdir;
 
