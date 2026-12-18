@@ -197,13 +197,24 @@ pub(crate) struct ClientConn {
     /// Signaled once the shell->client thread has finished any iterative attach
     /// handshake so the client->shell thread can start reading from the shared
     /// stream without racing for probe replies.
-    attach_ready: Option<crossbeam_channel::Sender<()>>,
+    attach_ready: Option<crossbeam_channel::Sender<InputScanStrategy>>,
+}
+
+pub(crate) enum InputScanStrategy {
+    // A legacy input scanning strategy for the vt100 session restore
+    // engine. The client->shell thread should continue to use the
+    // in-tree keybinding engine to scan and strip escape codes.
+    Vt100,
+    // The client->shell thread should use the given scanner to
+    // resolve and strip keybindings before sending input to the
+    // pty.
+    Vterm(shpool_vterm::KeyScanner<keybindings::Action>),
 }
 
 impl ClientConn {
-    fn signal_attach_ready(&mut self) {
+    fn signal_attach_ready(&mut self, strategy: InputScanStrategy) {
         if let Some(tx) = self.attach_ready.take() {
-            let _ = tx.send(());
+            let _ = tx.send(strategy);
         }
     }
 }
@@ -341,6 +352,7 @@ impl SessionInner {
         let watchable_master = pty_master.clone();
         let name = self.name.clone();
         let config = self.config.clone();
+        let bindings = self.keybindings();
         let closure = move || {
             let _s = span!(Level::INFO, "shell->client", s = name, cid = args.conn_id).entered();
 
@@ -386,13 +398,17 @@ impl SessionInner {
             // spools alone so they don't emit a restore buffer on fresh attach.
             if output_spool.term_mut().is_some() {
                 Self::restore_term_contents(
+                    &bindings,
                     output_spool.as_mut(),
                     &mut client_conn,
                     &mut session_restore_attacher,
                     &mut pty_master,
-                );
+                )?;
             } else if let ClientConnReq::New(conn) = &mut client_conn {
-                conn.signal_attach_ready();
+                conn.signal_attach_ready(Self::build_scan_strategy(
+                    &bindings,
+                    output_spool.as_mut(),
+                )?);
             }
 
             let mut resize_cmd = if let ClientConnReq::New(conn) = &client_conn {
@@ -483,11 +499,12 @@ impl SessionInner {
 
                 if needs_restore {
                     Self::restore_term_contents(
+                        &bindings,
                         output_spool.as_mut(),
                         &mut client_conn,
                         &mut session_restore_attacher,
                         &mut pty_master,
-                    );
+                    )?;
                 }
 
                 if !matches!(client_conn, ClientConnReq::New(_)) {
@@ -549,12 +566,13 @@ impl SessionInner {
                 if let Some(revents) = client_revents {
                     Self::handle_client_poll_wake(
                         revents,
+                        &bindings,
                         &mut buf,
                         output_spool.as_mut(),
                         &mut client_conn,
                         &mut session_restore_attacher,
                         &mut pty_master,
-                    );
+                    )?;
                 }
 
                 if session_restore_attacher
@@ -562,11 +580,12 @@ impl SessionInner {
                     .is_some_and(|s| time::Instant::now() >= s.deadline)
                 {
                     Self::handle_attach_timeout(
+                        &bindings,
                         output_spool.as_mut(),
                         &mut client_conn,
                         &mut session_restore_attacher,
                         &mut pty_master,
-                    );
+                    )?;
                 }
 
                 let hangup = pty_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR);
@@ -663,6 +682,25 @@ impl SessionInner {
         Ok(thread::Builder::new()
             .name(format!("shell->client({})", self.name))
             .spawn(move || log_if_error("error in shell->client", closure()))?)
+    }
+
+    fn build_scan_strategy(
+        bindings: &[(String, keybindings::Action)],
+        output_spool: &mut dyn SessionSpool,
+    ) -> anyhow::Result<InputScanStrategy> {
+        Ok(match output_spool.term_mut() {
+            None => InputScanStrategy::Vt100,
+            Some(term) => {
+                let bindings = bindings
+                    .iter()
+                    .map(|(k, a)| Ok((shpool_vterm::Chord::parse_sequence(k)?, *a)))
+                    .collect::<Result<Vec<_>, shpool_vterm::BindingError>>()
+                    .context("generating keybindings for scanner")?;
+                InputScanStrategy::Vterm(
+                    term.key_scanner(bindings).context("building key scanner")?,
+                )
+            }
+        })
     }
 
     fn handle_client_conn(
@@ -872,14 +910,15 @@ impl SessionInner {
     }
 
     fn restore_term_contents(
+        bindings: &[(String, keybindings::Action)],
         output_spool: &mut dyn SessionSpool,
         client_conn: &mut ClientConnReq,
         session_restore_attacher: &mut Option<SessionRestoreAttacher>,
         pty_master: &mut shpool_pty::fork::Master,
-    ) {
+    ) -> anyhow::Result<()> {
         info!("executing reattach protocol");
         let ClientConnReq::New(conn) = client_conn else {
-            return;
+            return Ok(());
         };
 
         if let Some(mut attacher) = output_spool.attacher() {
@@ -895,7 +934,7 @@ impl SessionInner {
                     });
                 }
                 Ok(false) => {
-                    conn.signal_attach_ready();
+                    conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
                 }
                 Err(err) => {
                     warn!("err writing initial attach step: {:?}", err);
@@ -903,7 +942,7 @@ impl SessionInner {
                     *session_restore_attacher = None;
                 }
             }
-            return;
+            return Ok(());
         }
 
         let restore_buf = output_spool.restore_buffer();
@@ -923,24 +962,27 @@ impl SessionInner {
                 warn!("err flushing session-restore: {:?}", err);
             }
         }
-        conn.signal_attach_ready();
+        conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
+
+        Ok(())
     }
 
     /// Handle readiness events on the client stream during an active iterative
     /// attach handshake.
     fn handle_client_poll_wake(
         revents: PollFlags,
+        bindings: &[(String, keybindings::Action)],
         buf: &mut [u8],
         output_spool: &mut dyn SessionSpool,
         client_conn: &mut ClientConnReq,
         session_restore_attacher: &mut Option<SessionRestoreAttacher>,
         pty_master: &mut shpool_pty::fork::Master,
-    ) {
+    ) -> anyhow::Result<()> {
         if revents.is_empty() {
-            return;
+            return Ok(());
         }
         let ClientConnReq::New(conn) = client_conn else {
-            return;
+            return Ok(());
         };
 
         if !revents.contains(PollFlags::POLLIN) {
@@ -949,7 +991,7 @@ impl SessionInner {
                 *client_conn = ClientConnReq::Disconnect;
                 *session_restore_attacher = None;
             }
-            return;
+            return Ok(());
         }
 
         let n = match conn.stream.read(buf) {
@@ -957,24 +999,24 @@ impl SessionInner {
                 info!("client EOF during attach handshake");
                 *client_conn = ClientConnReq::Disconnect;
                 *session_restore_attacher = None;
-                return;
+                return Ok(());
             }
             Ok(n) => n,
             Err(e)
                 if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) =>
             {
-                return;
+                return Ok(());
             }
             Err(e) => {
                 warn!("reading from client during reattach: {:?}", e);
                 *client_conn = ClientConnReq::Disconnect;
                 *session_restore_attacher = None;
-                return;
+                return Ok(());
             }
         };
 
         let Some(mut state) = session_restore_attacher.take() else {
-            return;
+            return Ok(());
         };
         let term = output_spool.term_mut().expect("spool returning attacher must provide term_mut");
         let step = state.attacher.step(term, &buf[..n]);
@@ -987,28 +1029,31 @@ impl SessionInner {
             }
             Ok(false) => {
                 info!("iterative attach complete");
-                conn.signal_attach_ready();
+                conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
             }
             Err(err) => {
                 warn!("err writing attach step: {:?}", err);
                 *client_conn = ClientConnReq::Disconnect;
             }
         }
+
+        Ok(())
     }
 
     /// Advance an active iterative attach handshake after its current probe
     /// round times out.
     fn handle_attach_timeout(
+        bindings: &[(String, keybindings::Action)],
         output_spool: &mut dyn SessionSpool,
         client_conn: &mut ClientConnReq,
         session_restore_attacher: &mut Option<SessionRestoreAttacher>,
         pty_master: &mut shpool_pty::fork::Master,
-    ) {
+    ) -> anyhow::Result<()> {
         let Some(mut state) = session_restore_attacher.take() else {
-            return;
+            return Ok(());
         };
         let ClientConnReq::New(conn) = client_conn else {
-            return;
+            return Ok(());
         };
 
         debug!("attach handshake round timed out");
@@ -1021,13 +1066,15 @@ impl SessionInner {
             }
             Ok(false) => {
                 info!("iterative attach finished after timeout");
-                conn.signal_attach_ready();
+                conn.signal_attach_ready(Self::build_scan_strategy(bindings, output_spool)?);
             }
             Err(err) => {
                 warn!("err writing attach timeout step: {:?}", err);
                 *client_conn = ClientConnReq::Disconnect;
             }
         }
+
+        Ok(())
     }
 
     /// Apply a single step of an iterative attach handshake. Returns whether
@@ -1249,21 +1296,12 @@ impl SessionInner {
         stop: &'scope AtomicBool,
         pty_master: &'scope shpool_pty::fork::Master,
         shell_to_client_client_stream: &'scope mut UnixStream,
-        attach_ready_rx: crossbeam_channel::Receiver<()>,
+        attach_ready_rx: crossbeam_channel::Receiver<InputScanStrategy>,
     ) -> anyhow::Result<thread::ScopedJoinHandle<'scope, anyhow::Result<()>>> {
-        let empty_bindings = vec![config::Keybinding {
-            binding: String::from("Ctrl-Space Ctrl-q"),
-            action: keybindings::Action::Detach,
-        }];
-        let bindings = keybindings::Bindings::new(
-            self.config
-                .get()
-                .keybinding
-                .as_ref()
-                .unwrap_or(&empty_bindings)
-                .iter()
-                .map(|binding| (binding.binding.as_str(), binding.action)),
-        );
+        // TODO: DO NOT SUBMIT: delay actually fully building the trie
+        // engine until we know we need it based on the scan strat.
+        let bindings =
+            keybindings::Bindings::new(self.keybindings().iter().map(|(k, a)| (k.as_str(), *a)));
 
         thread::Builder::new()
             .name(format!("client->shell({})", self.name))
@@ -1278,25 +1316,26 @@ impl SessionInner {
                 let mut keep_sections = vec![]; // (<start offset>, <end
                                                 // offset>)
                 let mut buf: Vec<u8> = vec![0; consts::BUF_SIZE];
+                let mut to_pty: Vec<u8> = vec![0; consts::BUF_SIZE];
                 let mut partial_keybinding = vec![];
 
                 // Wait for shell->client to finish any iterative attach
                 // handshake before reading from the shared unix stream so we
                 // don't race for probe replies.
-                loop {
+                let mut input_scan_strategy = loop {
                     if stop.load(Ordering::Relaxed) {
                         info!("recvd stop msg while waiting for attach handshake");
                         return Ok(());
                     }
                     match attach_ready_rx.recv_timeout(consts::JOIN_POLL_DURATION) {
-                        Ok(()) => break,
+                        Ok(strat) => break strat,
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
                         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                             info!("attach handshake channel closed, exiting client->shell");
                             return Ok(());
                         }
                     }
-                }
+                };
 
                 loop {
                     if stop.load(Ordering::Relaxed) {
@@ -1313,7 +1352,7 @@ impl SessionInner {
                     // Also, note that we don't access through the mutex because
                     // reads don't need to be excluded from
                     // trampling on writes.
-                    let mut len = shell_to_client_client_stream
+                    let len = shell_to_client_client_stream
                         .read(&mut buf)
                         .context("reading client chunk")?;
                     if len == 0 {
@@ -1328,94 +1367,130 @@ impl SessionInner {
                     // not given the need to copy the data),
                     // but just doing it inline doesn't seem have have
                     // a major perf impact, and this way is simpler.
-                    snip_sections.clear();
-                    for (i, byte) in buf[0..len].iter().enumerate() {
-                        use keybindings::BindingResult::*;
-                        match bindings.transition(*byte) {
-                            NoMatch
-                                if !partial_keybinding.is_empty()
-                                    && i < partial_keybinding.len() =>
-                            {
-                                // it turned out the partial keybinding match
-                                // was not
-                                // a real match, so flush it to the output
-                                // stream
-                                debug!(
-                                    "flushing partial keybinding_len={} i={}",
-                                    partial_keybinding.len(),
-                                    i
-                                );
-                                master_writer
-                                    .write_all(&partial_keybinding)
-                                    .context("writing partial keybinding")?;
-                                if i > 0 {
-                                    // snip the leading part of the input chunk
-                                    // that
-                                    // was part of this keybinding
-                                    snip_sections.push((i, i - 1));
-                                }
-                                partial_keybinding.clear()
-                            }
-                            NoMatch => {
-                                partial_keybinding.clear();
-                            }
-                            Partial => {
-                                partial_keybinding.push(*byte);
-                            }
-                            Match(action) => {
-                                info!("{:?} keybinding action fired", action);
-                                let keybinding_len = partial_keybinding.len() + 1;
-                                if keybinding_len < i {
-                                    // this keybinding is wholly contained in
-                                    // buf
-                                    debug!("snipping keybinding_len={} i={}", keybinding_len, i);
-                                    snip_sections.push((keybinding_len, i));
-                                } else {
-                                    // this keybinding was split across multiple
-                                    // input buffers, just snip the last bit
-                                    debug!("snipping split keybinding i={}", i);
-                                    snip_sections.push((i + 1, i));
-                                }
-                                partial_keybinding.clear();
+                    let actions = match &mut input_scan_strategy {
+                        InputScanStrategy::Vt100 => {
+                            snip_sections.clear();
+                            to_pty.clear();
+                            let actions = Self::scan_input_legacy(
+                                &mut bindings,
+                                &mut buf[..len],
+                                &mut to_pty,
+                                &mut snip_sections,
+                                &mut keep_sections,
+                                &mut partial_keybinding,
+                            );
+                            master_writer.write_all(&to_pty[..]).context("writing client chunk")?;
 
-                                use keybindings::Action::*;
-                                match action {
-                                    Detach => {
-                                        self.action_detach()?;
-                                        debug!("exiting client->shell thread after detach");
-                                        return Ok(());
-                                    }
-                                    NoOp => {}
-                                }
+                            master_writer.flush().context("flushing input from client to shell")?;
+                            actions
+                        }
+                        InputScanStrategy::Vterm(scanner) => {
+                            let scan_results = scanner.scan(&buf[..len]);
+                            master_writer
+                                .write_all(&scan_results.to_pty[..])
+                                .context("writing vterm scanned client chunk")?;
+                            master_writer.flush().context("flushing input from client to shell")?;
+                            scan_results.actions.into_iter().map(|(_, a)| a).collect()
+                        }
+                    };
+
+                    for action in actions {
+                        match action {
+                            keybindings::Action::Detach => {
+                                self.action_detach()?;
+                                debug!("exiting client->shell thread after detach");
+                                return Ok(());
+                            }
+                            keybindings::Action::NoOp => {
+                                info!("NoOp action fired");
                             }
                         }
                     }
-                    if !partial_keybinding.is_empty() {
-                        // we have a partial keybinding pending, so don't write
-                        // it to the output stream immediately
-                        let snip_chunk_len = if partial_keybinding.len() > len {
-                            len
-                        } else {
-                            partial_keybinding.len()
-                        };
-                        debug!(
-                            "end of buf w/ partial keybinding_len={} snip_chunk_len={} buf_len={}",
-                            partial_keybinding.len(),
-                            snip_chunk_len,
-                            len
-                        );
-                        snip_sections.push((snip_chunk_len, len - 1));
-                    }
-                    len = snip_buf(&mut buf[..], len, &snip_sections[..], &mut keep_sections);
-
-                    master_writer.write_all(&buf[0..len]).context("writing client chunk")?;
-
-                    master_writer.flush().context("flushing input from client to shell")?;
-
-                    debug!("flushed chunk of len {}", len);
                 }
             })
             .map_err(|e| anyhow!("{:?}", e))
+    }
+
+    fn scan_input_legacy<'input>(
+        bindings: &mut keybindings::Bindings,
+        buf: &'input mut [u8],
+        to_pty: &'input mut Vec<u8>, // storage for the to_pty buffer
+        snip_sections: &mut Vec<(usize, usize)>,
+        keep_sections: &mut Vec<(usize, usize)>,
+        partial_keybinding: &mut Vec<u8>,
+    ) -> Vec<keybindings::Action> {
+        let mut actions = vec![];
+
+        // We might be able to gain some perf by doing this scanning
+        // in a background thread (though maybe
+        // not given the need to copy the data),
+        // but just doing it inline doesn't seem have have
+        // a major perf impact, and this way is simpler.
+        snip_sections.clear();
+        for (i, byte) in buf.iter().enumerate() {
+            use keybindings::BindingResult::*;
+            match bindings.transition(*byte) {
+                NoMatch if !partial_keybinding.is_empty() && i < partial_keybinding.len() => {
+                    // it turned out the partial keybinding match
+                    // was not
+                    // a real match, so flush it to the output
+                    // stream
+                    debug!("flushing partial keybinding_len={} i={}", partial_keybinding.len(), i);
+                    to_pty.extend_from_slice(partial_keybinding);
+                    if i > 0 {
+                        // snip the leading part of the input chunk
+                        // that
+                        // was part of this keybinding
+                        snip_sections.push((i, i - 1));
+                    }
+                    partial_keybinding.clear()
+                }
+                NoMatch => {
+                    partial_keybinding.clear();
+                }
+                Partial => {
+                    partial_keybinding.push(*byte);
+                }
+                Match(action) => {
+                    info!("{:?} keybinding action fired", action);
+                    let keybinding_len = partial_keybinding.len() + 1;
+                    if keybinding_len < i {
+                        // this keybinding is wholly contained in
+                        // buf
+                        debug!("snipping keybinding_len={} i={}", keybinding_len, i);
+                        snip_sections.push((keybinding_len, i));
+                    } else {
+                        // this keybinding was split across multiple
+                        // input buffers, just snip the last bit
+                        debug!("snipping split keybinding i={}", i);
+                        snip_sections.push((i + 1, i));
+                    }
+                    partial_keybinding.clear();
+
+                    actions.push(action);
+                }
+            }
+        }
+        if !partial_keybinding.is_empty() {
+            // we have a partial keybinding pending, so don't write
+            // it to the output stream immediately
+            let snip_chunk_len = if partial_keybinding.len() > buf.len() {
+                buf.len()
+            } else {
+                partial_keybinding.len()
+            };
+            debug!(
+                "end of buf w/ partial keybinding_len={} snip_chunk_len={} buf_len={}",
+                partial_keybinding.len(),
+                snip_chunk_len,
+                buf.len()
+            );
+            snip_sections.push((snip_chunk_len, buf.len() - 1));
+        }
+        let len = snip_buf(buf, buf.len(), snip_sections, keep_sections);
+        to_pty.extend_from_slice(&buf[..len]);
+
+        actions
     }
 
     #[instrument(skip_all)]
@@ -1547,8 +1622,23 @@ impl SessionInner {
     }
 
     //
-    // actions which can be bound to keybindings
+    // Keybindings and action handlers
     //
+
+    fn keybindings(&self) -> Vec<(String, keybindings::Action)> {
+        let empty_bindings = vec![config::Keybinding {
+            binding: String::from("Ctrl-Space Ctrl-q"),
+            action: keybindings::Action::Detach,
+        }];
+        self.config
+            .get()
+            .keybinding
+            .as_ref()
+            .unwrap_or(&empty_bindings)
+            .iter()
+            .map(|binding| (String::from(&binding.binding), binding.action))
+            .collect()
+    }
 
     #[instrument(skip_all)]
     fn action_detach(&self) -> anyhow::Result<()> {
