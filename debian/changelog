@@ -13,6 +13,26 @@ shpool (0.11.8) unstable; urgency=low
 
   Other
 
+  * release v0.11.8 ([#455](https://github.com/shell-pool/shpool/pull/455))
+  * refactor shell->client thread ([#470](https://github.com/shell-pool/shpool/pull/470))
+  * refactor channel RPC calling convention
+
+ -- Shpool Authors <shpool-eng@google.com>  Fri, 18 Dec 2026 19:44:24 +0000
+
+shpool (0.11.8) unstable; urgency=low
+
+  Added
+
+  * integrate shpool-vterm Scanner API ([#472](https://github.com/shell-pool/shpool/pull/472))
+  * integrate Attacher API from shpool-vterm ([#471](https://github.com/shell-pool/shpool/pull/471))
+
+  Fixed
+
+  * bitrotten test ([#469](https://github.com/shell-pool/shpool/pull/469))
+  * stop resetting umask during daemonization ([#458](https://github.com/shell-pool/shpool/pull/458))
+
+  Other
+
   * refactor shell->client thread ([#470](https://github.com/shell-pool/shpool/pull/470))
   * refactor channel RPC calling convention
 
