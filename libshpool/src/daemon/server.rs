@@ -671,13 +671,23 @@ impl Server {
         // every list, attach, detach and kill in the daemon wedges behind a
         // single unresponsive session. Holding only an Arc keeps the ctl alive
         // if the session is removed while we talk to it.
+        struct DetachTarget {
+            session: String,
+            shell_to_client_ctl: Arc<Mutex<shell::ShellToClientCtl>>,
+            active_client: Arc<shell::ActiveClient>,
+        }
+
         let mut targets = Vec::with_capacity(request.sessions.len());
         {
             let _s = span!(Level::INFO, "lock(shells)").entered();
             let shells = self.shells.lock();
             for session in request.sessions.into_iter() {
                 if let Some(s) = shells.get(&session) {
-                    targets.push((session, Arc::clone(&s.shell_to_client_ctl)));
+                    targets.push(DetachTarget {
+                        session,
+                        shell_to_client_ctl: Arc::clone(&s.shell_to_client_ctl),
+                        active_client: Arc::clone(&s.active_client),
+                    });
                 } else {
                     not_found_sessions.push(session);
                 }
@@ -685,37 +695,19 @@ impl Server {
         }
 
         // Both halves are bounded, matching the session-message detach path.
-        // A session that cannot complete the handshake in time is reported as
-        // not attached rather than being allowed to stall the daemon.
+        // If shell->client is blocked writing to a stalled client and cannot
+        // answer in time, fall back to shutting down the client socket directly
+        // so the blocked write wakes with EPIPE and releases the session.
         let mut detached_sessions = Vec::with_capacity(targets.len());
-        for (session, shell_to_client_ctl) in targets.into_iter() {
-            let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
-            let shell_to_client_ctl = shell_to_client_ctl.lock();
-            let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
-            if let Err(err) = shell_to_client_ctl.client_connection.send_timeout(
-                shell::ClientConnMsg {
-                    req: shell::ClientConnReq::Disconnect,
-                    reply: client_conn_reply_tx,
-                },
-                SESSION_MSG_TIMEOUT,
-            ) {
-                error!("sending client detach to shell->client for {}: {:?}", session, err);
-                not_attached_sessions.push(session);
-                continue;
-            }
-            let status = match client_conn_reply_rx.recv_timeout(SESSION_MSG_TIMEOUT) {
-                Ok(status) => status,
-                Err(err) => {
-                    error!("getting client conn ack for {}: {:?}", session, err);
-                    not_attached_sessions.push(session);
-                    continue;
+        for target in targets.into_iter() {
+            match detach_client(&target.session, &target.shell_to_client_ctl, &target.active_client)
+            {
+                Ok(shell::ClientConnStatus::DetachNone) | Err(_) => {
+                    not_attached_sessions.push(target.session);
                 }
-            };
-            info!("detached session({}), status = {:?}", session, status);
-            if let shell::ClientConnStatus::DetachNone = status {
-                not_attached_sessions.push(session);
-            } else {
-                detached_sessions.push(session);
+                Ok(_) => {
+                    detached_sessions.push(target.session);
+                }
             }
         }
 
@@ -1008,33 +1000,19 @@ impl Server {
                 Ok(SessionMessageReply::Resize(ResizeReply::Ok))
             }
             SessionMessageRequestPayload::Detach => {
-                let shell_to_client_ctl = {
+                let (shell_to_client_ctl, active_client) = {
                     let _s = span!(Level::INFO, "detach_lock(shells)").entered();
                     let shells = self.shells.lock();
                     if let Some(session) = shells.get(&header.session_name) {
-                        Arc::clone(&session.shell_to_client_ctl)
+                        (
+                            Arc::clone(&session.shell_to_client_ctl),
+                            Arc::clone(&session.active_client),
+                        )
                     } else {
                         return Ok(SessionMessageReply::NotFound);
                     }
                 };
-                let _s = span!(Level::INFO, "lock(shell_to_client_ctl)").entered();
-                let (client_conn_reply_tx, client_conn_reply_rx) = crossbeam_channel::bounded(1);
-                let shell_to_client_ctl = shell_to_client_ctl.lock();
-
-                shell_to_client_ctl
-                    .client_connection
-                    .send_timeout(
-                        shell::ClientConnMsg {
-                            req: shell::ClientConnReq::Disconnect,
-                            reply: client_conn_reply_tx,
-                        },
-                        SESSION_MSG_TIMEOUT,
-                    )
-                    .context("sending client detach to shell->client")?;
-                let status = client_conn_reply_rx
-                    .recv_timeout(SESSION_MSG_TIMEOUT)
-                    .context("getting client conn ack")?;
-                info!("detached session({}), status = {:?}", header.session_name, status);
+                detach_client(&header.session_name, &shell_to_client_ctl, &active_client)?;
                 Ok(SessionMessageReply::Detach(SessionMessageDetachReply::Ok))
             }
         }
@@ -1272,9 +1250,11 @@ impl Server {
             maybe_switch: maybe_switch_tx,
         }));
 
+        let active_client = Arc::new(shell::ActiveClient::default());
         let mut session_inner = shell::SessionInner {
             name: header.name.clone(),
             shell_to_client_ctl: Arc::clone(&shell_to_client_ctl),
+            active_client: Arc::clone(&active_client),
             pty_master: fork,
             client_stream: Some(client_stream),
             config: self.config.clone(),
@@ -1315,6 +1295,7 @@ impl Server {
 
         Ok(shell::Session {
             shell_to_client_ctl,
+            active_client,
             pager_ctl: Arc::new(Mutex::new(None)),
             child_pid,
             child_exit_notifier,
@@ -1494,6 +1475,63 @@ fn parse_connect_header(stream: &mut UnixStream) -> anyhow::Result<ConnectHeader
         Err(err) if limited.limit() == 0 => Err(err)
             .context(format!("connect header exceeded {MAX_CONNECT_HEADER_SIZE} byte limit")),
         Err(err) => Err(err).context("parsing header"),
+    }
+}
+
+/// Ask `shell->client` to politely disconnect the active client (so it receives
+/// an `ExitStatus(0)` chunk). If the control loop does not answer in time--for
+/// example because it is blocked writing to a stalled client--shut the client's
+/// socket down directly so the blocked write wakes with `EPIPE`.
+fn detach_client(
+    session: &str,
+    shell_to_client_ctl: &Mutex<shell::ShellToClientCtl>,
+    active_client: &shell::ActiveClient,
+) -> anyhow::Result<shell::ClientConnStatus> {
+    let (res, active_conn_id) = {
+        let _s = span!(Level::INFO, "lock(shell_to_client_ctl)", s = session).entered();
+        let ctl = shell_to_client_ctl.lock();
+        let active_conn_id = active_client.conn_id();
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let res = ctl
+            .client_connection
+            .send_timeout(
+                shell::ClientConnMsg { req: shell::ClientConnReq::Disconnect, reply: reply_tx },
+                SESSION_MSG_TIMEOUT,
+            )
+            .context("sending client detach to shell->client")
+            .and_then(|()| {
+                reply_rx.recv_timeout(SESSION_MSG_TIMEOUT).context("getting client conn ack")
+            });
+        (res, active_conn_id)
+    };
+
+    match res {
+        Ok(status) => {
+            info!("detached session({}), status = {:?}", session, status);
+            Ok(status)
+        }
+        Err(err) => {
+            error!("detaching session({}) via shell->client failed: {:?}", session, err);
+            if let Some(conn_id) = active_conn_id {
+                match active_client.shutdown_if(conn_id) {
+                    Ok(true) => {
+                        info!(
+                            "force-shutdown stalled client socket for {} (conn_id={})",
+                            session, conn_id
+                        );
+                        return Ok(shell::ClientConnStatus::Detached);
+                    }
+                    Ok(false) => {}
+                    Err(shutdown_err) => {
+                        warn!(
+                            "shutting down stalled client socket for {}: {:?}",
+                            session, shutdown_err
+                        );
+                    }
+                }
+            }
+            Err(err)
+        }
     }
 }
 
