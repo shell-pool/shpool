@@ -172,7 +172,7 @@ impl Client {
             cmp::Ordering::Equal => Ok(ClientResult::JustClient(Client { stream })),
             cmp::Ordering::Less => Ok(ClientResult::VersionMismatch {
                 warning: format!(
-                    "client protocol (version {:?}) is older than daemon protocol (version {:?})",
+                    "shpool: client protocol (version {:?}) is older than daemon protocol (version {:?})",
                     shpool_protocol::VERSION,
                     daemon_version.version,
                 ),
