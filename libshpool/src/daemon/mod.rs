@@ -115,3 +115,76 @@ pub fn run(
 
     Ok(())
 }
+
+/// Close every file descriptor strictly greater than `STDERR_FD` before
+/// `exec`ing a forked child process.
+///
+/// Uses only async-signal-safe syscalls so it is safe to call between `fork()`
+/// and `exec()` in the multithreaded daemon.
+///
+/// On Linux >= 5.9, `close_range` closes the entire range in one syscall
+/// without iterating up to `RLIMIT_NOFILE` (which can be very large in
+/// containers). It is invoked via `syscall` rather than the glibc wrapper so
+/// we do not require glibc >= 2.34 at link time, falling back to the `sysconf`
+/// loop on older kernels or under seccomp policies that block `close_range`.
+///
+/// # Safety
+///
+/// The caller must be executing in a freshly forked child process about to
+/// `exec` (or exit) without returning to code that relies on previously opened
+/// descriptors remaining valid.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn close_non_stdio_fds() {
+    let first_fd = consts::STDERR_FD + 1;
+    // Safety: `close_range` is async-signal-safe, and the caller guarantees
+    // this process is a freshly forked child about to exec.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first_fd as libc::c_uint,
+            libc::c_uint::MAX,
+            0 as libc::c_uint,
+        )
+    };
+    if rc != 0 {
+        // Safety: same preconditions as the caller's contract.
+        unsafe {
+            close_non_stdio_fds_via_sysconf();
+        }
+    }
+}
+
+/// Close every file descriptor strictly greater than `STDERR_FD` before
+/// `exec`ing a forked child process.
+///
+/// Uses only async-signal-safe syscalls so it is safe to call between `fork()`
+/// and `exec()` in the multithreaded daemon.
+///
+/// # Safety
+///
+/// The caller must be executing in a freshly forked child process about to
+/// `exec` (or exit) without returning to code that relies on previously opened
+/// descriptors remaining valid.
+#[cfg(not(target_os = "linux"))]
+pub(crate) unsafe fn close_non_stdio_fds() {
+    // Safety: same preconditions as the caller's contract.
+    unsafe {
+        close_non_stdio_fds_via_sysconf();
+    }
+}
+
+// Safety: caller must satisfy the same preconditions as `close_non_stdio_fds`.
+unsafe fn close_non_stdio_fds_via_sysconf() {
+    let first_fd = consts::STDERR_FD + 1;
+    // Safety: `sysconf(_SC_OPEN_MAX)` reads the open-file limit without
+    // allocating or taking locks.
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let max_fd = if max_fd > 0 { i32::try_from(max_fd).unwrap_or(i32::MAX) } else { 1024 };
+    for fd in first_fd..max_fd {
+        // Safety: the caller guarantees this is a freshly forked child about to
+        // exec; `EBADF` for unused descriptor slots is intentionally ignored.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}

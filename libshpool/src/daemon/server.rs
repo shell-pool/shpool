@@ -1154,8 +1154,10 @@ impl Server {
             if noecho {
                 tty::disable_echo(slave.borrow_fd()).context("disabling echo on pty")?;
             }
-            for fd in consts::STDERR_FD + 1..(nix::unistd::SysconfVar::OPEN_MAX as i32) {
-                let _ = nix::unistd::close(fd);
+            // Safety: we are in the freshly forked child immediately before
+            // `exec`ing the shell or exiting.
+            unsafe {
+                crate::daemon::close_non_stdio_fds();
             }
             let err = cmd.exec();
             eprintln!("shell exec err: {err:?}");

@@ -9,7 +9,10 @@ use ntest::timeout;
 
 mod support;
 
-use crate::support::{daemon::DaemonArgs, tmpdir};
+use crate::support::{
+    daemon::{AttachArgs, DaemonArgs},
+    tmpdir,
+};
 
 /// A MaybeSwitch write reset must disconnect the client while preserving the
 /// output worker and original shell for subsequent attaches.
@@ -520,6 +523,72 @@ fn detach_of_stalled_client_does_not_wedge_daemon() -> anyhow::Result<()> {
     assert!(list_out.status.success(), "list did not complete");
 
     let _ = signal::kill(client_pid, Signal::SIGCONT);
+
+    Ok(())
+}
+
+/// Regression test for https://github.com/shell-pool/shpool/issues/369.
+/// When spawning a session's subprocess, `spawn_subshell` used to close
+/// inherited file descriptors up to `SysconfVar::OPEN_MAX as i32` — the enum
+/// discriminant (`_SC_OPEN_MAX`, e.g. 4 on Linux) rather than the result of
+/// calling `sysconf(OPEN_MAX)`. Any non-`CLOEXEC` fd at or above that small
+/// number leaks into the child, including the session's own pty slave fd and
+/// the pty master fds of other running sessions.
+#[test]
+#[timeout(15000)]
+fn spawned_command_does_not_inherit_extra_fds() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("norc.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    // Keep another session alive so the daemon holds an open pty master fd
+    // for it when `fd-test` is spawned.
+    let mut other = daemon_proc
+        .attach(
+            "other",
+            AttachArgs {
+                background: true,
+                cmd: Some(String::from("sleep 60")),
+                null_stdin: true,
+                ..Default::default()
+            },
+        )
+        .context("starting background session")?;
+    assert!(other.proc.wait()?.success(), "background attach failed");
+
+    // Redirect stdout to a file in place with `exec` so `sh` does not keep a
+    // saved stdout descriptor open and PTY framing or fast-exit hangups cannot
+    // affect the captured output. Glob `/dev/fd/*` directly instead of calling
+    // `ls`, since BSD `ls` on macOS uses `fts_open` and opens an extra
+    // descriptor for the starting directory in addition to `/dev/fd/`.
+    let fd_list_path = daemon_proc.tmp_dir.path().join("fds.txt");
+    let mut attach_proc = daemon_proc
+        .attach(
+            "fd-test",
+            AttachArgs {
+                cmd: Some(format!("sh -c 'exec > {}; echo /dev/fd/*'", fd_list_path.display())),
+                ..Default::default()
+            },
+        )
+        .context("starting fd-test attach proc")?;
+    let status = attach_proc.proc.wait().context("waiting for fd-test attach proc")?;
+    assert!(status.success(), "fd-test attach failed with {status:?}");
+
+    let raw = fs::read_to_string(&fd_list_path).context("reading recorded fd list")?;
+    let mut fds: Vec<i32> = raw
+        .split_whitespace()
+        .map(|entry| {
+            entry
+                .strip_prefix("/dev/fd/")
+                .unwrap_or(entry)
+                .parse::<i32>()
+                .with_context(|| format!("parsing fd {entry:?}"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    fds.sort_unstable();
+
+    // Only stdin/stdout/stderr (0, 1, 2) plus the single directory fd opened
+    // while globbing `/dev/fd/` (3) should be open.
+    assert_eq!(fds, vec![0, 1, 2, 3], "spawned command inherited unexpected file descriptors");
 
     Ok(())
 }
