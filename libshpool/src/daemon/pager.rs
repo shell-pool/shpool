@@ -136,8 +136,10 @@ impl Pager {
         info!("forking pager pty proc");
         let fork = shpool_pty::fork::Fork::from_ptmx().context("forking pty")?;
         if fork.is_child().is_ok() {
-            for fd in consts::STDERR_FD + 1..(nix::unistd::SysconfVar::OPEN_MAX as i32) {
-                let _ = nix::unistd::close(fd);
+            // Safety: we are in the freshly forked child immediately before
+            // `exec`ing the pager or exiting.
+            unsafe {
+                crate::daemon::close_non_stdio_fds();
             }
             let err = cmd.exec();
             eprintln!("pager exec err: {err:?}");

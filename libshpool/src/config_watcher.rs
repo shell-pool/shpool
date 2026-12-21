@@ -648,18 +648,25 @@ mod test {
     #[timeout(30000)]
     fn writes_larger_than_debounce() {
         let state = setup("base", "sub/config.toml").unwrap();
+        let reload_timeout = Duration::from_secs(5);
 
         state.watcher.worker_ready();
         fs::write(&state.target_path, "test").unwrap();
+        // Wait for the first reload rather than sleeping a fixed multiple of
+        // `DEBOUNCE_TIME`: macOS FSEvents delivery can exceed 100ms under CI
+        // load, and `worker_ready` can return early on a buffered idle token
+        // from an earlier poll tick, which would otherwise coalesce the two
+        // writes into one reload or drop the watcher before the second fires.
+        state.rx.recv_timeout(reload_timeout).expect("expected first reload");
 
         thread::sleep(DEBOUNCE_TIME * 2);
-        state.watcher.worker_ready();
         fs::write(&state.target_path, "another").unwrap();
+        state.rx.recv_timeout(reload_timeout).expect("expected second reload");
 
         drop_watcher(state.watcher);
 
-        let reloads: Vec<_> = state.rx.into_iter().collect();
-        assert_eq!(reloads.len(), 2);
+        let extra_reloads: Vec<_> = state.rx.into_iter().collect();
+        assert!(extra_reloads.is_empty(), "expected no extra reloads, got {}", extra_reloads.len());
     }
 
     #[test]
