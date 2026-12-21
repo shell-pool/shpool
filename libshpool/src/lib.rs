@@ -188,6 +188,16 @@ your session start in your workspace root depending on a 'workspace' var.
 See 'shpool help var' for more details."
         )]
         start_cmd: Option<String>,
+        #[clap(
+            long,
+            value_name = "ENV_VAR",
+            long_help = "Additional environment variable to forward to the session
+
+May be specified multiple times, once per variable. These variable names are
+appended to the forward list already selected by the configuration and read
+from the client environment."
+        )]
+        forward_env: Vec<String>,
         #[clap(long_help = "The name of the shell session to create or attach to
 
 Session names support templates, and if a session name changes based on a
@@ -468,8 +478,19 @@ pub unsafe fn run(
             log_level_handle,
             socket,
         ),
-        Commands::Attach { force, background, ttl, cmd, dir, start_cmd, name } => {
-            attach::run(socket, config_manager, name, force, background, ttl, cmd, dir, start_cmd)
+        Commands::Attach { force, background, ttl, cmd, dir, start_cmd, forward_env, name } => {
+            attach::run(
+                socket,
+                config_manager,
+                name,
+                force,
+                background,
+                ttl,
+                cmd,
+                dir,
+                start_cmd,
+                forward_env,
+            )
         }
         Commands::Detach { sessions } => detach::run(sessions, socket),
         Commands::Kill { sessions } => kill::run(sessions, socket),
@@ -489,3 +510,30 @@ pub unsafe fn run(
 
 struct NoopHooks {}
 impl hooks::Hooks for NoopHooks {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_attach_forward_env() {
+        let args = Args::try_parse_from([
+            "shpool",
+            "attach",
+            "--forward-env=FOO",
+            "--forward-env",
+            "BAR",
+            "--forward-env=CSV,VAL",
+            "my-session",
+        ])
+        .unwrap();
+
+        match args.command {
+            Commands::Attach { forward_env, name, .. } => {
+                assert_eq!(name, "my-session");
+                assert_eq!(forward_env, vec!["FOO", "BAR", "CSV,VAL"]);
+            }
+            other => panic!("expected Attach command, got {other:?}"),
+        }
+    }
+}

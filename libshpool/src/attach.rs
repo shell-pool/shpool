@@ -50,6 +50,7 @@ pub fn run(
     cmd: Option<String>,
     dir: Option<String>,
     start_cmd: Option<String>,
+    forward_env: Vec<String>,
 ) -> anyhow::Result<()> {
     info!("\n\n======================== STARTING ATTACH ============================\n\n");
     test_hooks::emit("attach-startup");
@@ -83,7 +84,7 @@ pub fn run(
         None => None,
     };
 
-    let attach = Attach { config_manager, force, background, ttl, tmpls, socket };
+    let attach = Attach { config_manager, force, background, ttl, tmpls, socket, forward_env };
 
     attach.run()
 }
@@ -95,6 +96,7 @@ struct Attach {
     ttl: Option<time::Duration>,
     tmpls: Templates,
     socket: PathBuf,
+    forward_env: Vec<String>,
 }
 
 impl Attach {
@@ -252,28 +254,11 @@ impl Attach {
             }
         };
 
-        let forward_env = self.config_manager.get().forward_env.clone();
-        let full_env: Vec<(String, String)> = env::vars().collect();
-        let local_env: Vec<(String, String)> = match forward_env {
-            Some(config::ForwardEnv::All(false)) => vec![],
-            Some(config::ForwardEnv::All(true)) => full_env,
-            None | Some(config::ForwardEnv::List(_)) => {
-                let mut local_env_keys = HashSet::with_capacity(4);
-                for key in vec!["TERM", "DISPLAY", "LANG", "SSH_AUTH_SOCK"].into_iter() {
-                    local_env_keys.insert(key);
-                }
-                if let Some(config::ForwardEnv::List(fenv)) = &forward_env {
-                    for var in fenv.iter() {
-                        local_env_keys.insert(var);
-                    }
-                };
-
-                full_env
-                    .into_iter()
-                    .filter(|(var, _)| local_env_keys.contains(var.as_str()))
-                    .collect()
-            }
-        };
+        let local_env = collect_local_env(
+            &self.config_manager.get().forward_env,
+            env::vars().collect(),
+            &self.forward_env,
+        );
         debug!(
             "local env keys: {:?}",
             local_env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()
@@ -386,6 +371,28 @@ impl Attach {
             }
         }
     }
+}
+
+fn collect_local_env(
+    config_forward_env: &Option<config::ForwardEnv>,
+    full_env: Vec<(String, String)>,
+    cli_forward_env: &[String],
+) -> Vec<(String, String)> {
+    let mut local_env_keys = match config_forward_env {
+        Some(config::ForwardEnv::All(true)) => return full_env,
+        Some(config::ForwardEnv::All(false)) => HashSet::with_capacity(cli_forward_env.len()),
+        None | Some(config::ForwardEnv::List(_)) => {
+            let mut keys = HashSet::with_capacity(4 + cli_forward_env.len());
+            keys.extend(["TERM", "DISPLAY", "LANG", "SSH_AUTH_SOCK"]);
+            if let Some(config::ForwardEnv::List(fenv)) = config_forward_env {
+                keys.extend(fenv.iter().map(String::as_str));
+            }
+            keys
+        }
+    };
+    local_env_keys.extend(cli_forward_env.iter().map(String::as_str));
+
+    full_env.into_iter().filter(|(var, _)| local_env_keys.contains(var.as_str())).collect()
 }
 
 struct Templates {
@@ -517,5 +524,42 @@ impl SignalHandler {
     fn get_session_name(&self) -> String {
         let session_name = self.session_name.lock().unwrap();
         session_name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|k| (*k).to_string()).collect()
+    }
+
+    #[test]
+    fn collect_local_env_appends_cli_keys() {
+        let full = pairs(&[("TERM", "xterm"), ("FOO", "1"), ("BAR", "2"), ("BAZ", "3")]);
+        let cli = keys(&["FOO", "BAZ", "BAZ", "MISSING"]);
+
+        let got = collect_local_env(&Some(config::ForwardEnv::List(keys(&["FOO"]))), full, &cli);
+        assert_eq!(got, pairs(&[("TERM", "xterm"), ("FOO", "1"), ("BAZ", "3")]));
+    }
+
+    #[test]
+    fn collect_local_env_with_all_false_and_true() {
+        let full = pairs(&[("TERM", "xterm"), ("FOO", "1"), ("BAR", "2")]);
+        let cli = keys(&["BAR"]);
+
+        assert_eq!(
+            collect_local_env(&Some(config::ForwardEnv::All(false)), full.clone(), &cli),
+            pairs(&[("BAR", "2")])
+        );
+        assert_eq!(
+            collect_local_env(&Some(config::ForwardEnv::All(true)), full.clone(), &cli),
+            full
+        );
     }
 }
