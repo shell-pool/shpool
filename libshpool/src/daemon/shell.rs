@@ -113,6 +113,59 @@ pub struct SessionLifecycleState {
     pub attachment: Option<Attachment>,
 }
 
+/// A clone of the currently attached client's socket, keyed by connection id.
+/// Kept outside [`ShellToClientCtl`] so detach callers can shut the socket down
+/// directly when `shell->client` is blocked writing to a stalled client.
+#[derive(Debug, Default)]
+pub struct ActiveClient {
+    state: Mutex<Option<(usize, UnixStream)>>,
+}
+
+impl ActiveClient {
+    pub(crate) fn set(&self, conn_id: usize, stream: UnixStream) -> ActiveClientGuard<'_> {
+        *self.state.lock() = Some((conn_id, stream));
+        ActiveClientGuard { active: self, conn_id }
+    }
+
+    pub(crate) fn conn_id(&self) -> Option<usize> {
+        self.state.lock().as_ref().map(|(id, _)| *id)
+    }
+
+    /// Shut down the active client socket if it still matches `conn_id`.
+    /// Returns `true` if a matching socket was present and shut down.
+    pub(crate) fn shutdown_if(&self, conn_id: usize) -> anyhow::Result<bool> {
+        let stream = {
+            let mut state = self.state.lock();
+            if state.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                state.take().map(|(_, s)| s)
+            } else {
+                None
+            }
+        };
+        match stream {
+            Some(stream) => {
+                shutdown_socket(&stream, net::Shutdown::Both)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+pub(crate) struct ActiveClientGuard<'a> {
+    active: &'a ActiveClient,
+    conn_id: usize,
+}
+
+impl Drop for ActiveClientGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.active.state.lock();
+        if state.as_ref().is_some_and(|(id, _)| *id == self.conn_id) {
+            *state = None;
+        }
+    }
+}
+
 /// Session represent a shell session
 #[derive(Debug)]
 pub struct Session {
@@ -121,6 +174,7 @@ pub struct Session {
     pub child_pid: libc::pid_t,
     pub child_exit_notifier: Arc<ExitNotifier>,
     pub shell_to_client_ctl: Arc<Mutex<ShellToClientCtl>>,
+    pub active_client: Arc<ActiveClient>,
     /// Asks the shell->client thread for the session's [`SessionMetadata`]. It
     /// is kept here rather than in [`ShellToClientCtl`] so that requesters
     /// don't wait for that lock.
@@ -168,6 +222,7 @@ impl Session {
 pub struct SessionInner {
     pub name: String, // to improve logging
     pub shell_to_client_ctl: Arc<Mutex<ShellToClientCtl>>,
+    pub active_client: Arc<ActiveClient>,
     pub pty_master: shpool_pty::fork::Fork,
     pub client_stream: Option<UnixStream>,
     pub config: config::Manager,
@@ -1144,6 +1199,10 @@ impl SessionInner {
             client_stream.try_clone().context("creating shell->client client stream handle")?;
         let output_sink =
             io::BufWriter::new(client_stream.try_clone().context("wrapping stream in bufwriter")?);
+        let _active_client_guard = self.active_client.set(
+            conn_id,
+            client_stream.try_clone().context("creating active client stream handle")?,
+        );
 
         let (attach_ready_tx, attach_ready_rx) = crossbeam_channel::bounded(1);
         {
@@ -1249,9 +1308,15 @@ impl SessionInner {
                     // to handle that ourselves
                     shutdown_socket(&client_stream, net::Shutdown::Both)?;
                 } else {
-                    let status = client_conn_reply_rx.recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT)
-                        .context("waiting for client connection ack (2)")?;
-                    info!("detached from shell->client, status = {:?}", status);
+                    match client_conn_reply_rx.recv_timeout(SHELL_TO_CLIENT_CTL_TIMEOUT) {
+                        Ok(status) => {
+                            info!("detached from shell->client, status = {:?}", status);
+                        }
+                        Err(err) => {
+                            info!("failed waiting for shell->client disconnect ack: {:?}", err);
+                            shutdown_socket(&client_stream, net::Shutdown::Both)?;
+                        }
+                    }
                 }
             }
 

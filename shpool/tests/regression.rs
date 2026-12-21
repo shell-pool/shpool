@@ -9,7 +9,10 @@ use ntest::timeout;
 
 mod support;
 
-use crate::support::{daemon::DaemonArgs, tmpdir};
+use crate::support::{
+    daemon::{AttachArgs, DaemonArgs},
+    tmpdir,
+};
 
 /// A MaybeSwitch write reset must disconnect the client while preserving the
 /// output worker and original shell for subsequent attaches.
@@ -520,6 +523,88 @@ fn detach_of_stalled_client_does_not_wedge_daemon() -> anyhow::Result<()> {
     assert!(list_out.status.success(), "list did not complete");
 
     let _ = signal::kill(client_pid, Signal::SIGCONT);
+
+    Ok(())
+}
+
+/// Regression test for a stalled client wedging `shpool attach -f` on a
+/// session (https://github.com/shell-pool/shpool/issues/335).
+///
+/// The `shell->client` thread writes to the attached client's Unix socket using
+/// blocking I/O and also owns the control loop that handles attach/detach
+/// messages. If a client stops draining output (e.g. a stalled ssh window or
+/// suspended terminal) until the socket buffer fills, `shell->client` blocks in
+/// `write()` and stops servicing `Disconnect` requests. A subsequent
+/// `shpool attach -f` then fails to take over the session even though the
+/// underlying shell is still alive.
+#[test]
+#[timeout(30000)]
+fn stalled_client_does_not_wedge_force_attach() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new(
+        "norc.toml",
+        DaemonArgs {
+            // Do not attach a test-hook socket: `shell->client` emits a
+            // synchronous `daemon-wrote-s2c-chunk` event per PTY read, and an
+            // unread hook socket fills macOS's 8 KiB Unix socket buffer
+            // mid-flood.
+            listen_events: false,
+            verbosity: 1,
+            ..DaemonArgs::default()
+        },
+    )
+    .context("starting daemon proc")?;
+
+    let mut stalled =
+        daemon_proc.attach("sh1", Default::default()).context("starting stalled attach proc")?;
+
+    let mut line_matcher = stalled.line_matcher()?;
+    stalled.run_cmd("echo ready")?;
+    line_matcher.scan_until_re("ready$")?;
+
+    let sessions: serde_json::Value = serde_json::from_slice(&daemon_proc.list_json()?.stdout)?;
+    let shell_pid = sessions["sessions"][0]["shell_pid"].as_i64().unwrap();
+
+    // Flood far more output than the Unix socket buffers hold, then stop the
+    // client once we know the command reached the shell so it stops draining
+    // and `shell->client` blocks in `write()`.
+    stalled.run_cmd(
+        "echo starting-flood; sleep 0.1; head -c 2097152 /dev/zero | tr '\\0' 'x'; echo; echo flood-done",
+    )?;
+    line_matcher.scan_until_re("starting-flood$")?;
+    let stalled_pid = Pid::from_raw(stalled.proc.id() as i32);
+    signal::kill(stalled_pid, Signal::SIGSTOP).context("stopping attach client")?;
+
+    // Give the flood time to fill the kernel socket buffers behind the stopped
+    // client so `shell->client` is genuinely parked in `write()`.
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // A forced reattach must be able to take over the session while the old
+    // client is still stopped, preserving the original shell.
+    let mut reattached = daemon_proc
+        .attach("sh1", AttachArgs { force: true, ..Default::default() })
+        .context("starting forced reattach proc")?;
+    let mut reattached_out = reattached.line_matcher()?;
+    reattached.run_cmd("echo recovered")?;
+
+    let result = reattached_out.scan_until_re("recovered$");
+    let _ = signal::kill(stalled_pid, Signal::SIGCONT);
+
+    if let Err(err) = result {
+        let status = reattached.proc.try_wait();
+        let _ = reattached.proc.kill();
+        let _ = reattached.proc.wait();
+        let mut stderr = String::new();
+        if let Some(mut s) = reattached.proc.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut s, &mut stderr);
+        }
+        return Err(anyhow!(
+            "forced reattach failed while previous client was stalled: {err:?}; status={status:?}; stderr={stderr:?}"
+        ));
+    }
+
+    let sessions: serde_json::Value = serde_json::from_slice(&daemon_proc.list_json()?.stdout)?;
+    assert_eq!(sessions["sessions"][0]["shell_pid"].as_i64(), Some(shell_pid));
+    assert_eq!(sessions["sessions"][0]["status"], "Attached");
 
     Ok(())
 }
