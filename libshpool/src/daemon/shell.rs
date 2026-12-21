@@ -1298,8 +1298,6 @@ impl SessionInner {
         shell_to_client_client_stream: &'scope mut UnixStream,
         attach_ready_rx: crossbeam_channel::Receiver<InputScanStrategy>,
     ) -> anyhow::Result<thread::ScopedJoinHandle<'scope, anyhow::Result<()>>> {
-        // TODO: DO NOT SUBMIT: delay actually fully building the trie
-        // engine until we know we need it based on the scan strat.
         let bindings =
             keybindings::Bindings::new(self.keybindings().iter().map(|(k, a)| (k.as_str(), *a)));
 
