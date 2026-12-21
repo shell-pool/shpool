@@ -1,4 +1,12 @@
 
+shpool (0.11.9) unstable; urgency=low
+
+  Other
+
+  * remove dangling comment ([#474](https://github.com/shell-pool/shpool/pull/474))
+
+ -- Shpool Authors <shpool-eng@google.com>  Mon, 21 Dec 2026 17:15:24 +0000
+
 shpool (0.11.8) unstable; urgency=low
 
   Added
