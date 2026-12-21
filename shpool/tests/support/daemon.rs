@@ -52,6 +52,7 @@ pub struct AttachArgs {
     pub force: bool,
     pub background: bool,
     pub extra_env: Vec<(String, String)>,
+    pub forward_env: Vec<String>,
     pub ttl: Option<time::Duration>,
     pub cmd: Option<String>,
     pub dir: Option<String>,
@@ -378,6 +379,9 @@ impl Proc {
         if let Some(start_cmd) = &args.start_cmd {
             cmd.arg("--start-cmd");
             cmd.arg(start_cmd);
+        }
+        for var in &args.forward_env {
+            cmd.arg(format!("--forward-env={var}"));
         }
         let proc = cmd.arg(name).spawn().context(format!("spawning attach proc for {name}"))?;
 

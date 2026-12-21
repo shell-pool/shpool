@@ -297,6 +297,100 @@ fn forward_env_none() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
+fn forward_env_flag() -> anyhow::Result<()> {
+    let mut daemon_proc = support::daemon::Proc::new("forward_env.toml", DaemonArgs::default())
+        .context("starting daemon proc")?;
+
+    let bidi_done_w = daemon_proc.events.take().unwrap().waiter(["daemon-bidi-stream-done"]);
+    {
+        let mut attach_proc = daemon_proc
+            .attach(
+                "sh1",
+                AttachArgs {
+                    extra_env: vec![
+                        (String::from("FOO"), String::from("foo")),
+                        (String::from("BAR"), String::from("bar")),
+                        (String::from("BAZ"), String::from("baz")),
+                        (String::from("QUX"), String::from("qux")),
+                        (String::from("UNFORWARDED"), String::from("nope")),
+                    ],
+                    forward_env: vec![
+                        String::from("BAZ"),
+                        String::from("QUX"),
+                        String::from("MISSING"),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .context("starting attach proc")?;
+
+        let mut line_matcher = attach_proc.line_matcher()?;
+
+        attach_proc.run_cmd(r#"echo "$FOO:$BAR:$BAZ:$QUX:$MISSING:$UNFORWARDED" "#)?;
+        line_matcher.scan_until_re("foo:bar:baz:qux::$")?;
+    }
+
+    daemon_proc.events = Some(bidi_done_w.wait_final_event("daemon-bidi-stream-done")?);
+
+    {
+        let mut attach_proc = daemon_proc
+            .attach(
+                "sh1",
+                AttachArgs {
+                    extra_env: vec![
+                        (String::from("FOO"), String::from("foonew")),
+                        (String::from("BAR"), String::from("bar")),
+                        (String::from("BAZ"), String::from("baznew")),
+                        (String::from("QUX"), String::from("quxnew")),
+                    ],
+                    forward_env: vec![String::from("BAZ"), String::from("QUX")],
+                    ..Default::default()
+                },
+            )
+            .context("starting attach proc")?;
+
+        let mut line_matcher = attach_proc.line_matcher()?;
+
+        attach_proc.run_cmd(r#"source $SHPOOL_SESSION_DIR/forward.env "#)?;
+        attach_proc.run_cmd(r#"echo "$FOO:$BAR:$BAZ:$QUX" "#)?;
+        line_matcher.scan_until_re("foonew:bar:baznew:quxnew$")?;
+    }
+
+    Ok(())
+}
+
+#[test]
+#[timeout(30000)]
+fn forward_env_flag_with_config_none() -> anyhow::Result<()> {
+    let mut daemon_proc =
+        support::daemon::Proc::new("forward_env_none.toml", DaemonArgs::default())
+            .context("starting daemon proc")?;
+
+    let mut attach_proc = daemon_proc
+        .attach(
+            "sh1",
+            AttachArgs {
+                extra_env: vec![
+                    (String::from("FOO"), String::from("foo")),
+                    (String::from("BAR"), String::from("bar")),
+                    (String::from("DISPLAY"), String::from("fake-display")),
+                ],
+                forward_env: vec![String::from("BAR")],
+                ..Default::default()
+            },
+        )
+        .context("starting attach proc")?;
+
+    let mut line_matcher = attach_proc.line_matcher()?;
+
+    attach_proc.run_cmd(r#"echo "$FOO:$DISPLAY:$BAR" "#)?;
+    line_matcher.scan_until_re("::bar$")?;
+
+    Ok(())
+}
+
+#[test]
+#[timeout(30000)]
 fn forward_env_live_reload_bash() -> anyhow::Result<()> {
     let mut daemon_proc =
         support::daemon::Proc::new("forward_env_bash.toml", DaemonArgs::default())
