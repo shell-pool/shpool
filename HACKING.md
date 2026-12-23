@@ -226,11 +226,6 @@ Some tests are skipped on macOS due to platform differences:
   Linux shell paths (`/usr/bin/zsh`, `/usr/bin/fish`) that don't exist
   on macOS where shells are installed elsewhere.
 
-- `motd_pager`, `motd_debounced_pager_debounces`, `motd_debounced_pager_unbounces`,
-  `motd_env_test_pager_preserves_term_env_var`: These tests exercise the
-  pager functionality which has a PTY output issue on macOS where data
-  from the pager subprocess doesn't reach the client.
-
 These tests are marked with `#[cfg_attr(target_os = "macos", ignore)]`
 and will be skipped automatically when running `cargo test` on macOS.
 
