@@ -65,8 +65,6 @@ fn start() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // systemd activation is a linux only
-                                         // feature
 fn systemd_activation() -> anyhow::Result<()> {
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
     let sock_path = tmp_dir.path().join("shpool.socket");

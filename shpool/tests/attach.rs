@@ -399,9 +399,20 @@ fn forward_env_live_reload_bash() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)]
 fn forward_env_live_reload_zsh() -> anyhow::Result<()> {
-    let mut daemon_proc = support::daemon::Proc::new("forward_env_zsh.toml", DaemonArgs::default())
+    let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
+
+    // zsh lives in different places on macOS (/bin/zsh) vs Linux (/usr/bin/zsh).
+    let zsh_path = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/usr/bin/zsh" };
+    let config_tmpl = fs::read_to_string(support::testdata_file("forward_env_zsh.toml.tmpl"))?;
+    let config_contents = config_tmpl.replace("SHELL", zsh_path);
+    let config_file = tmp_dir.path().join("forward_env_zsh.toml");
+    {
+        let mut f = fs::File::create(&config_file)?;
+        f.write_all(config_contents.as_bytes())?;
+    }
+
+    let mut daemon_proc = support::daemon::Proc::new(&config_file, DaemonArgs::default())
         .context("starting daemon proc")?;
 
     let mut waiter = daemon_proc
@@ -1893,7 +1904,6 @@ fn snapshot_attach_output<P: AsRef<OsStr>>(
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_pager() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -1942,7 +1952,6 @@ fn motd_pager() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_debounced_pager_debounces() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -1995,7 +2004,6 @@ fn motd_debounced_pager_debounces() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_debounced_pager_unbounces() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -2051,7 +2059,6 @@ fn motd_debounced_pager_unbounces() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_env_test_pager_preserves_term_env_var() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
