@@ -1893,7 +1893,6 @@ fn snapshot_attach_output<P: AsRef<OsStr>>(
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_pager() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -1942,7 +1941,6 @@ fn motd_pager() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_debounced_pager_debounces() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -1995,7 +1993,6 @@ fn motd_debounced_pager_debounces() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_debounced_pager_unbounces() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
@@ -2051,7 +2048,6 @@ fn motd_debounced_pager_unbounces() -> anyhow::Result<()> {
 
 #[test]
 #[timeout(30000)]
-#[cfg_attr(target_os = "macos", ignore)] // pager pty output issue
 fn motd_env_test_pager_preserves_term_env_var() -> anyhow::Result<()> {
     // set up the config
     let tmp_dir = tmpdir::Dir::new("/tmp/shpool-test")?;
