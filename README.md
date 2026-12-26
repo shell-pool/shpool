@@ -95,9 +95,9 @@ wiki page contains some information about known pitfalls.
 
 ### [Configuration](./CONFIG.md)
 
-You can customize some of `shpool`s behavior by editing your
-`~/.config/shpool/config.toml` file. For an in depth discussion
-of configuration options see [CONFIG.md](./CONFIG.md).
+Customize shpool by editing `~/.config/shpool/config.toml`. On macOS,
+`XDG_CONFIG_HOME` and an existing config under `~/Library/Application Support`
+take precedence. See [CONFIG.md](./CONFIG.md) for the search order and options.
 
 ### Templates
 

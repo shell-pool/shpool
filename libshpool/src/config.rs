@@ -43,24 +43,15 @@ pub struct Manager {
 impl Manager {
     /// Create a new config manager.
     ///
-    /// Unless given as the `config_file` argument, config files are read from
-    /// the following paths in the reverse priority order:
-    ///
-    /// - System level config: /etc/shpool/config.toml
-    /// - User level config: $XDG_CONFIG_HOME/shpool/config.toml or
-    ///   $HOME/.config/shpool/config.toml if $XDG_CONFIG_HOME is not set
-    ///
-    /// For each top level field, values read later will overrides those read
-    /// eariler. The exact merging strategy is as defined in
-    /// `Config::merge`.
+    /// An explicit config file replaces all defaults. Otherwise, load
+    /// /etc/shpool/config.toml followed by the user config (see CONFIG.md).
+    /// Later values take precedence as defined in `Config::merge`.
     pub fn new(config_file: Option<&str>) -> Result<Self> {
-        let config_dir = Self::config_dir()?;
-
         let config_files = match config_file {
             None => {
                 vec![
                     Cow::from(Path::new("/etc/shpool/config.toml")),
-                    Cow::from(config_dir.join("config.toml")),
+                    Cow::from(Self::config_dir()?.join("config.toml")),
                 ]
             }
             Some(config_file) => {
@@ -145,7 +136,31 @@ impl Manager {
         Ok(dir)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "macos")]
+    fn config_base_dir() -> anyhow::Result<PathBuf> {
+        let user_info = user::info().context("getting user info")?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        Ok(Self::macos_config_base_dir(Path::new(&user_info.home_dir), xdg))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_config_base_dir(home: &Path, xdg: Option<PathBuf>) -> PathBuf {
+        if let Some(dir) = xdg.filter(|dir| dir.is_absolute()) {
+            return dir;
+        }
+
+        // Preserve the native path (including its watcher) for existing
+        // installations and when neither file has been created yet.
+        let native = home.join("Library/Application Support");
+        let fallback = home.join(".config");
+        let file = "shpool/config.toml";
+        if matches!(native.join(file).try_exists(), Ok(false)) && fallback.join(file).is_file() {
+            return fallback;
+        }
+        native
+    }
+
+    #[cfg(target_os = "ios")]
     fn config_base_dir() -> anyhow::Result<PathBuf> {
         let user_info = user::info().context("getting user info")?;
         let mut path = PathBuf::from(user_info.home_dir);
@@ -452,6 +467,28 @@ impl From<bool> for ForwardEnv {
 mod test {
     use super::*;
     use ntest::timeout;
+
+    #[test]
+    fn macos_config_precedence() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let native = home.path().join("Library/Application Support");
+        let fallback = home.path().join(".config");
+        let xdg = home.path().join("xdg");
+        let lookup = |dir| Manager::macos_config_base_dir(home.path(), dir);
+
+        assert_eq!(lookup(None), native);
+        fs::create_dir_all(native.join("shpool"))?;
+        fs::create_dir_all(fallback.join("shpool"))?;
+        fs::write(fallback.join("shpool/config.toml"), "")?;
+        assert_eq!(lookup(None), fallback);
+        assert_eq!(lookup(Some(PathBuf::new())), fallback);
+        assert_eq!(lookup(Some(PathBuf::from("relative"))), fallback);
+
+        fs::write(native.join("shpool/config.toml"), "")?;
+        assert_eq!(lookup(None), native);
+        assert_eq!(lookup(Some(xdg.clone())), xdg);
+        Ok(())
+    }
 
     #[test]
     #[timeout(30000)]
