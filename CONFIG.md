@@ -5,9 +5,19 @@ on the `Config` struct defined in `libshpool/src/config.rs`, but
 this document aims to provide some high level explanations of
 some common configuration options.
 
-You can specify the path to your config file by passing a
-`-c /path/to/config.toml` flag, or by creating and
-editing `~/.config/shpool/config.toml`.
+Use `-c /path/to/config.toml` to load only that file. Otherwise, shpool
+loads `/etc/shpool/config.toml` followed by a user config, normally
+`~/.config/shpool/config.toml`.
+
+On macOS, shpool selects one user config at startup:
+
+1. If `XDG_CONFIG_HOME` is an absolute path, use `$XDG_CONFIG_HOME/shpool/config.toml`.
+2. Otherwise, prefer `~/Library/Application Support/shpool/config.toml` if it exists.
+3. Fall back to `~/.config/shpool/config.toml` if it exists.
+
+If neither file exists, shpool keeps watching the native macOS path.
+Edits to the selected file reload automatically. Restart the daemon to
+switch to a different path.
 
 ## Prompt Prefix
 
