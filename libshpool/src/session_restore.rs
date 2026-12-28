@@ -67,6 +67,13 @@ pub(crate) trait SessionSpool {
     /// etc.
     fn restore_buffer(&self) -> Vec<u8>;
 
+    /// Gets a byte sequence to reset the attached terminal back to clean
+    /// defaults on a graceful detach, without mutating the spool's session
+    /// state.
+    fn detach_restore_codes(&self) -> Vec<u8> {
+        vec![]
+    }
+
     /// Process bytes from pty master.
     fn process(&mut self, bytes: &[u8]);
 
@@ -199,6 +206,10 @@ impl SessionSpool for Vterm {
                 self.term.contents(shpool_vterm::ContentRegion::BottomLines(nlines as usize))
             }
         }
+    }
+
+    fn detach_restore_codes(&self) -> Vec<u8> {
+        self.term.detach_restore_codes()
     }
 
     fn process(&mut self, bytes: &[u8]) {

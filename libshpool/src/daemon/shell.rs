@@ -592,14 +592,12 @@ impl SessionInner {
                 if hangup {
                     info!("pty master hung up, exiting shell->client thread");
 
-                    // If we have an attached client conn, make a best effort
-                    // attempt to forward the exit status.
+                    // If we have an attached client conn, reset the terminal
+                    // and make a best effort attempt to forward the exit
+                    // status.
                     if let ClientConnReq::New(mut conn) = client_conn {
-                        if let Some(exit_status) =
-                            args.child_exit_notifier.wait(Some(SHELL_EXIT_WAIT_DUR))
-                        {
-                            Self::write_exit_chunk(&mut conn.sink, exit_status);
-                        }
+                        let exit_status = args.child_exit_notifier.wait(Some(SHELL_EXIT_WAIT_DUR));
+                        Self::hangup(output_spool.as_ref(), &mut conn, exit_status)?;
                     }
                     return Ok(());
                 }
@@ -718,8 +716,7 @@ impl SessionInner {
                 *needs_restore = true;
                 *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
-                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    Self::hangup(output_spool, old_conn, Some(0))?;
                     ClientConnStatus::Replaced
                 } else {
                     ClientConnStatus::New
@@ -757,8 +754,7 @@ impl SessionInner {
                 *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
                     info!("disconnect, shutting down client stream");
-                    Self::write_exit_chunk(&mut old_conn.sink, 0);
-                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
+                    Self::hangup(output_spool, old_conn, Some(0))?;
                     ClientConnStatus::Detached
                 } else {
                     info!("disconnect, no client stream to shut down");
@@ -775,13 +771,7 @@ impl SessionInner {
                 *session_restore_attacher = None;
                 let ack = if let ClientConnReq::New(old_conn) = client_conn {
                     info!("disconnectexit({}), shutting down client stream", exit_status);
-                    old_conn.attach_ready.take();
-
-                    // write an exit status frame so the attach process
-                    // can exit with the same exit code as the child shell
-                    Self::write_exit_chunk(&mut old_conn.sink, exit_status);
-                    shutdown_socket(&old_conn.stream, net::Shutdown::Both)?;
-
+                    Self::hangup(output_spool, old_conn, Some(exit_status))?;
                     ClientConnStatus::Detached
                 } else {
                     info!("disconnectexit({}), no client stream to shut down", exit_status);
@@ -1101,20 +1091,86 @@ impl SessionInner {
         Ok(step.awaiting_reply)
     }
 
-    fn write_exit_chunk<W: io::Write>(mut sink: W, status: i32) {
-        let status_buf: [u8; 4] = status.to_le_bytes();
-        let chunk = Chunk { kind: ChunkKind::ExitStatus, buf: status_buf.as_slice() };
-        match chunk.write_to(&mut sink).and_then(|_| sink.flush()) {
-            Ok(_) => {
-                trace!("wrote exit status chunk");
+    /// Write any detach restore codes and an optional exit status frame to the
+    /// client, flush, and shut down the client socket so a detaching or exiting
+    /// terminal receives clean reset sequences before disconnect.
+    fn hangup(
+        output_spool: &dyn SessionSpool,
+        conn: &mut ClientConn,
+        exit_status: Option<i32>,
+    ) -> anyhow::Result<()> {
+        conn.attach_ready.take();
+
+        let codes = output_spool.detach_restore_codes();
+        let mut write_ok = true;
+        if !codes.is_empty() {
+            trace!("writing detach restore codes len={}", codes.len());
+            for block in codes.chunks(consts::BUF_SIZE) {
+                let chunk = Chunk { kind: ChunkKind::Data, buf: block };
+                match chunk.write_to(&mut conn.sink) {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        trace!("client hangup while writing detach restore codes: {:?}", e);
+                        write_ok = false;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("writing detach restore codes chunk: {:?}", e);
+                        write_ok = false;
+                        break;
+                    }
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                trace!("client hangup: {:?}", e);
+        }
+
+        if write_ok {
+            if let Some(status) = exit_status {
+                let status_buf: [u8; 4] = status.to_le_bytes();
+                let chunk = Chunk { kind: ChunkKind::ExitStatus, buf: status_buf.as_slice() };
+                match chunk.write_to(&mut conn.sink) {
+                    Ok(_) => {
+                        trace!("wrote exit status chunk");
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        trace!("client hangup: {:?}", e);
+                        write_ok = false;
+                    }
+                    Err(e) => {
+                        error!("writing exit status chunk: {:?}", e);
+                        write_ok = false;
+                    }
+                }
             }
-            Err(e) => {
-                error!("writing exit status chunk: {:?}", e);
+        }
+
+        if write_ok && (!codes.is_empty() || exit_status.is_some()) {
+            match conn.sink.flush() {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    trace!("client hangup while flushing hangup frames: {:?}", e);
+                }
+                Err(e) => {
+                    error!("flushing hangup frames: {:?}", e);
+                }
             }
-        };
+        }
+
+        shutdown_socket(&conn.stream, net::Shutdown::Both)
     }
 
     /// bidi_stream shuffles bytes between the subprocess and
