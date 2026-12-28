@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, Read},
     process::ChildStdout,
     thread, time,
@@ -38,6 +39,7 @@ pub struct FakeTerminal {
     csi_buf: Vec<u8>,
     pub raw_out: Vec<u8>,
     alt_screen: bool,
+    dec_private_modes: BTreeSet<u16>,
     main_stack: Vec<u16>,
     alt_stack: Vec<u16>,
     pub kitty_queries: usize,
@@ -58,6 +60,7 @@ impl FakeTerminal {
             csi_buf: Vec::new(),
             raw_out: Vec::new(),
             alt_screen: false,
+            dec_private_modes: BTreeSet::new(),
             main_stack: Vec::new(),
             alt_stack: Vec::new(),
             kitty_queries: 0,
@@ -89,6 +92,19 @@ impl FakeTerminal {
 
     pub fn flags(&self) -> u16 {
         self.active_stack().last().copied().unwrap_or(0)
+    }
+
+    pub fn alt_screen(&self) -> bool {
+        self.alt_screen
+    }
+
+    pub fn dec_private_mode(&self, mode: u16) -> bool {
+        self.dec_private_modes.contains(&mode)
+    }
+
+    pub fn active_mouse_modes(&self) -> Vec<u16> {
+        const MOUSE_MODES: [u16; 9] = [9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016];
+        MOUSE_MODES.into_iter().filter(|m| self.dec_private_modes.contains(m)).collect()
     }
 
     pub fn send_raw(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -133,12 +149,42 @@ impl FakeTerminal {
     }
 
     pub fn wait_clean_exit(&mut self) -> anyhow::Result<()> {
-        // Keep stdin open across wait() so we verify the daemon detached us
-        // rather than reacting to stdin EOF.
-        let _stdin = self.proc.proc.stdin.take();
-        let status = self.proc.proc.wait().context("waiting for attach proc")?;
+        let status = self.drain_and_wait()?;
         assert!(status.success(), "expected clean detach, got {status:?}");
         Ok(())
+    }
+
+    pub fn drain_and_wait(&mut self) -> anyhow::Result<std::process::ExitStatus> {
+        // Drain any remaining output written before the attach process exits
+        // (such as detach restore escape codes) while keeping stdin open so we
+        // verify the daemon disconnected us rather than reacting to stdin EOF.
+        let _stdin = self.proc.proc.stdin.take();
+        self.drain_until_eof()?;
+        self.proc.proc.wait().context("waiting for attach proc")
+    }
+
+    fn drain_until_eof(&mut self) -> anyhow::Result<()> {
+        let start = time::Instant::now();
+        let mut buf = [0u8; 4096];
+        loop {
+            match self.stdout.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    let chunk = buf[..n].to_vec();
+                    self.feed(&chunk)?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > READ_TIMEOUT {
+                        return Err(anyhow!(
+                            "timed out waiting for EOF; raw_out={:?}",
+                            String::from_utf8_lossy(&self.raw_out)
+                        ));
+                    }
+                    thread::sleep(POLL_SLEEP);
+                }
+                Err(e) => return Err(e).context("draining attach stdout"),
+            }
+        }
     }
 
     pub fn wait_until_bytes(&mut self, needle: &[u8]) -> anyhow::Result<()> {
@@ -241,13 +287,25 @@ impl FakeTerminal {
                     self.send_raw(b"\x1b[?62;22c")?;
                 }
             }
-            // DECSET: enter alternate screen buffer.
-            (b"?1049", b'h') | (b"?1047", b'h') | (b"?47", b'h') => {
-                self.alt_screen = true;
-            }
-            // DECRST: leave alternate screen buffer.
-            (b"?1049", b'l') | (b"?1047", b'l') | (b"?47", b'l') => {
-                self.alt_screen = false;
+            // DECSET / DECRST (`CSI ? p1 ; p2 ; ... h` / `l`), including alt
+            // screen, mouse reporting, focus reporting, and bracketed paste.
+            (p, b'h' | b'l') if p.starts_with(b"?") => {
+                let enable = final_byte == b'h';
+                if let Ok(body) = std::str::from_utf8(&p[1..]) {
+                    for part in body.split(';') {
+                        let Ok(mode) = part.parse::<u16>() else {
+                            continue;
+                        };
+                        if enable {
+                            self.dec_private_modes.insert(mode);
+                        } else {
+                            self.dec_private_modes.remove(&mode);
+                        }
+                        if matches!(mode, 47 | 1047 | 1049) {
+                            self.alt_screen = enable;
+                        }
+                    }
+                }
             }
             // `CSI > [flags] u`: push kitty keyboard flags (default 0).
             (p, b'u') if p.starts_with(b">") => {
